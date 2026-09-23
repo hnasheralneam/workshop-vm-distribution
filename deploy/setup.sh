@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Provision guacamole 1.6.0 through Docker, sets up its json extension, then sets up and starts workshop-vm as a systemd service.
 # Run with sudo
+set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -55,7 +56,7 @@ ask_var() {
     [[ -n "${!name:-}" ]] && prompt="$label [${!name}]"
     read -r -p "$prompt: " input
   fi
-  [[ -n "$input" ]] && printf -v "$name" '%s' "$input"
+  if [[ -n "$input" ]]; then printf -v "$name" '%s' "$input"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -97,8 +98,8 @@ module_guac_up() {
   docker compose up -d --remove-orphans
   local i ok=""
   for i in $(seq 1 30); do
-    if docker compose ps 2>/dev/null | grep -q guacamole && \
-       docker logs guacamole 2>/dev/null | grep -q "Encrypted JSON Authentication"; then
+    if docker compose ps 2>/dev/null | grep guacamole >/dev/null && \
+       docker logs guacamole 2>/dev/null | grep "Encrypted JSON Authentication" >/dev/null; then
       ok=1; break
     fi
     sleep 3
@@ -111,7 +112,7 @@ module_guac_up() {
 # 03 · workshop-vm-distribution app (clone, venv, dependencies)
 # ---------------------------------------------------------------------------
 module_app_clone() {
-  git clone --depth 1 "$REPO_CLONE_URL" "$APP_DIR/workshop-vm-distribution"
+  [[ -d "$APP_DIR/workshop-vm-distribution/.git" ]] || git clone --depth 1 "$REPO_CLONE_URL" "$APP_DIR/workshop-vm-distribution"
 }
 
 module_app_venv() {
@@ -156,6 +157,8 @@ module_env() {
 # ---------------------------------------------------------------------------
 module_systemd() {
   local app_root="$APP_DIR/workshop-vm-distribution"
+  id -u workshop-vm >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin workshop-vm
+  chown -R workshop-vm:workshop-vm "$app_root"
   sed -e "s|__APP_ROOT__|$app_root|g" -e "s|__PORT__|$PORT|g" \
     "$SCRIPT_DIR/workshop-vm.service" > /etc/systemd/system/workshop-vm.service
   chmod 644 /etc/systemd/system/workshop-vm.service
