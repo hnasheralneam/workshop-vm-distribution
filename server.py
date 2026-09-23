@@ -48,12 +48,15 @@ def rate_limited(exc):
     return jsonify(detail="Too many requests. Please wait a minute and try again."), 429
 
 
-def is_expired(entry):
-    return entry.get("expires_at") is not None and time.time() >= entry["expires_at"]
+CLAIM_GRACE_SECONDS = 120
+
+
+def is_expired(entry, grace=0):
+    return entry.get("expires_at") is not None and time.time() + grace >= entry["expires_at"]
 
 
 def is_available(entry):
-    return not entry["claimed"] and not entry.get("reserved") and not is_expired(entry)
+    return not entry["claimed"] and not entry.get("reserved") and not entry.get("destroying") and not is_expired(entry, CLAIM_GRACE_SECONDS)
 
 
 def entry_ref(entry):
@@ -132,6 +135,11 @@ def finalize_reservation(entries, vmid, url, state, ttl):
             state["expires_at"] = entry["expires_at"]
             state["done"] = True
     return entries
+
+
+def finalize_claim(final_entry, url, state):
+    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], url, state, entry_ttl(final_entry)))
+    return bool(state.get("done"))
 
 
 def mint_or_prune(entry, ttl, pool_predicate, log_prefix):
@@ -319,7 +327,8 @@ def claim():
     if url is None:
         return jsonify(detail="VM is not reachable right now. Please contact your instructor."), 502
 
-    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], url, state, entry_ttl(final_entry)))
+    if not finalize_claim(final_entry, url, state):
+        return jsonify(detail="That machine was just reclaimed. Please try again."), 503
     return jsonify(url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
 
 
@@ -342,6 +351,7 @@ def run_claim_wait(ticket, config):
     state = {}
     try:
         while True:
+            running = provision_running_for(code)
             state = {}
 
             def reserve(entries):
@@ -360,11 +370,10 @@ def run_claim_wait(ticket, config):
                     return is_available(e) and entry_ref(e) == code
 
                 url, final_entry = mint_or_prune(entry, entry_ttl(entry), predicate, "Claim")
-                if url is not None:
-                    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], url, state, entry_ttl(final_entry)))
+                if url is not None and finalize_claim(final_entry, url, state):
                     set_ticket(ticket, status="ready", url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
                     return
-            if not provision_running_for(code):
+            if not running:
                 break
             time.sleep(3)
 
@@ -403,7 +412,8 @@ def claim_from_pool(config):
         url, final_entry = mint_or_prune(entry, entry_ttl(entry), predicate, "Claim")
         if url is None:
             return jsonify(detail="VM is not reachable right now. Please try again."), 502
-        poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], url, state, entry_ttl(final_entry)))
+        if not finalize_claim(final_entry, url, state):
+            return jsonify(detail="That machine was just reclaimed. Please try again."), 503
         return jsonify(status="ready", url=url, pool=pool_name, expires_at=state.get("expires_at"), uid=state.get("uid"))
 
     if provision_running_for(code):
@@ -426,7 +436,7 @@ def validate():
     url = body.get("url", "")
     entries = poolstore.load(POOL_FILE)
     entry = find_entry(entries, uid, url)
-    if entry is None:
+    if entry is None or entry.get("released"):
         return jsonify(valid=False)
     if not entry.get("claimed"):
         return jsonify(valid=False, expired=is_expired(entry))
@@ -444,7 +454,7 @@ def validate():
     state = {}
 
     def replace_expired(current):
-        expired = next((e for e in current if identity_match(e, uid, url) and e.get("claimed")), None)
+        expired = next((e for e in current if identity_match(e, uid, url) and e.get("claimed") and not e.get("released")), None)
         if expired is None:
             state["gone"] = True
             return current
@@ -532,6 +542,7 @@ def release():
         for entry in entries:
             if identity_match(entry, uid, url) and entry.get("claimed"):
                 entry["expires_at"] = time.time()
+                entry["released"] = True
                 state["entry"] = entry
         return entries
 
@@ -923,14 +934,14 @@ def admin_extend():
 
     def extend(entries):
         for entry in entries:
-            if entry["vmid"] == vmid:
+            if entry["vmid"] == vmid and not entry.get("destroying"):
                 entry["expires_at"] = max(entry.get("expires_at") or 0, time.time()) + hours * 3600
                 state["entry"] = entry
         return entries
 
     poolstore.update(POOL_FILE, extend)
     if "entry" not in state:
-        return jsonify(detail=f"No VM with vmid {vmid!r}."), 404
+        return jsonify(detail=f"No VM with vmid {vmid!r}, or it is being destroyed."), 404
     return jsonify(vmid=vmid, expires_at=state["entry"]["expires_at"])
 
 
@@ -1003,7 +1014,7 @@ def ensure_uids(entries):
 
 def startup():
     configs = poolstore.update(CONFIGS_FILE, normalize_configs, dict)
-    poolstore.update(POOL_FILE, lambda entries: ensure_uids(migrate_pool_entries([{k: v for k, v in e.items() if k != "reserved"} for e in entries], configs)))
+    poolstore.update(POOL_FILE, lambda entries: ensure_uids(migrate_pool_entries([{k: v for k, v in e.items() if k not in ("reserved", "destroying")} for e in entries], configs)))
     applog.log.info(f"Loaded {len(poolstore.load(POOL_FILE))} VM(s) from {POOL_FILE}")
     if REAP_INTERVAL_SECONDS > 0:
         threading.Thread(target=reap_expired_vms, daemon=True).start()
