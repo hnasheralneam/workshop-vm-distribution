@@ -23,6 +23,7 @@ Edit `.env` with your Proxmox and Guacamole details:
 - `PROXMOX_URL`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_SECRET`, `PROXMOX_NODE`, `VERIFY_SSL`
 - `GUACAMOLE_URL`, `GUACAMOLE_INTERNAL_URL`, `GUACAMOLE_KEY`
 - `URL_OUTPUT_FILE`, `ADMIN_PASSWORD`, `LOG_FILE`, `PORT`
+- `BIND_HOST`, `TRUSTED_PROXY_HOPS`: behind a reverse proxy or tunnel on the same host, set `BIND_HOST=127.0.0.1` and `TRUSTED_PROXY_HOPS=1`. Leave `TRUSTED_PROXY_HOPS=0` when the portal is exposed directly, otherwise clients can spoof `X-Forwarded-For` to dodge rate limits
 
 Template VM id/username/password, access method, VM count, and link duration aren't in `.env`; they're entered per pool, either in the admin "New pool" form or interactively when running `provision.py` directly.
 
@@ -33,9 +34,9 @@ Template VM id/username/password, access method, VM count, and link duration are
    ```
 2. Start the portal (serves `index.html` on `http://0.0.0.0:5000`, students claim a VM at `/api/claim`):
    ```bash
-   gunicorn -w 1 --threads "$(( $(nproc) > 2 ? $(nproc) - 1 : $(nproc) ))" -b 0.0.0.0:5000 server:app
+   gunicorn -w 1 --threads 32 -b 0.0.0.0:5000 server:app
    ```
-   `-w 1` is required: pool/job state and the VM-reaper thread live in process memory, so extra worker processes would each keep their own out-of-sync copy. `--threads` gives concurrency within that one process instead (cores − 1 above 2 cores, otherwise all cores). (`python server.py` still works for quick local testing, but runs Flask's unhardened dev server.)
+   `-w 1` is required: pool/job state and the VM-reaper thread live in process memory, so extra worker processes would each keep their own out-of-sync copy. `--threads` gives concurrency within that one process instead; requests mostly wait on Proxmox and Guacamole, so the thread count isn't tied to cores (`deploy/run.sh` reads `GUNICORN_THREADS`, default 32). (`python server.py` still works for quick local testing, but runs Flask's unhardened dev server.)
 3. Tear down workshop VMs when done (interactive confirmation, only removes `workshop-`-prefixed VMs that are still tracked in `pool.json`):
    ```bash
    python destroy.py

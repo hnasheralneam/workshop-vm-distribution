@@ -30,9 +30,11 @@ CONFIGS_FILE = BASE_DIR / "configs.json"
 REAP_INTERVAL_SECONDS = 60
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 MAX_VMS = int(os.getenv("MAX_VMS", "2"))
+TRUSTED_PROXY_HOPS = int(os.getenv("TRUSTED_PROXY_HOPS", "0"))
 
 app = Flask(__name__, static_folder=None)
-app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+if TRUSTED_PROXY_HOPS:
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUSTED_PROXY_HOPS, x_proto=TRUSTED_PROXY_HOPS)
 limiter = Limiter(app=app, key_func=get_remote_address, default_limits=[])
 ADMIN_LIMIT = "60/minute"
 
@@ -330,6 +332,7 @@ def provision_running_for(code):
 def start_ticket():
     ticket = str(uuid.uuid4())
     with ticket_lock:
+        prune_tickets_locked(time.time())
         redeem_tickets[ticket] = {"status": "provisioning", "stage": "cloning"}
     return ticket
 
@@ -552,11 +555,13 @@ def release():
 
 
 redeem_tickets = {}
+ticket_drop_at = {}
 
 
-def drop_ticket(ticket):
-    with ticket_lock:
+def prune_tickets_locked(now):
+    for ticket in [t for t, at in ticket_drop_at.items() if at <= now]:
         redeem_tickets.pop(ticket, None)
+        ticket_drop_at.pop(ticket, None)
 
 
 def set_ticket(ticket, **fields):
@@ -566,7 +571,7 @@ def set_ticket(ticket, **fields):
             status = fields.get("status")
             if status in ("ready", "error"):
                 retention = 86400 if status == "ready" else 600
-                threading.Timer(retention, drop_ticket, args=(ticket,)).start()
+                ticket_drop_at[ticket] = time.time() + retention
 
 
 def find_pool_by_code(code):
@@ -634,6 +639,7 @@ def redeem():
 @limiter.limit("60/minute")
 def redeem_status(ticket):
     with ticket_lock:
+        prune_tickets_locked(time.time())
         snapshot = dict(redeem_tickets[ticket]) if ticket in redeem_tickets else None
     if snapshot is None:
         return jsonify(detail="Unknown ticket."), 404
