@@ -64,9 +64,9 @@ def entry_ref(entry):
 
 
 def identity_match(entry, uid, url):
-    if uid:
-        return entry.get("uid") == uid
-    return bool(url) and url in (entry.get("url"), entry.get("prev_url"))
+    if entry.get("uid"):
+        return isinstance(uid, str) and uid == entry["uid"]
+    return isinstance(url, str) and bool(url) and url in (entry.get("url"), entry.get("prev_url"))
 
 
 def find_entry(entries, uid, url):
@@ -108,7 +108,12 @@ def generate_pool_code(used):
 
 
 def normalize_code(code):
-    return (code or "").strip().upper()
+    return code.strip().upper() if isinstance(code, str) else ""
+
+
+def json_body():
+    body = request.get_json(silent=True)
+    return body if isinstance(body, dict) else {}
 
 
 def unreserve(entries, vmid):
@@ -283,7 +288,7 @@ def types():
     for code, config in configs.items():
         pools[code] = {"name": config_pool_name(config), "code": None if config.get("private") else code, "available": 0, "dispenser": bool(config.get("dispenser")), "private": bool(config.get("private"))}
     for entry in poolstore.load(POOL_FILE):
-        if not is_available(entry):
+        if not is_available(entry) or entry_ref(entry) not in configs:
             continue
         ref = entry_ref(entry)
         group = pools.setdefault(ref, {"name": ref, "code": None, "available": 0, "dispenser": False, "private": False})
@@ -294,7 +299,7 @@ def types():
 @app.route("/api/claim", methods=["POST"])
 @limiter.limit("10/minute")
 def claim():
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     if body.get("code"):
         config = find_pool_by_code(body.get("code"))
         if config is None:
@@ -302,12 +307,12 @@ def claim():
         return claim_from_pool(config)
 
     configs = load_configs()
-    private_refs = {code for code, cfg in configs.items() if cfg.get("private")}
+    public_refs = {code for code, cfg in configs.items() if not cfg.get("private")}
 
     state = {}
 
     def reserve(entries):
-        available = [entry for entry in entries if is_available(entry) and entry_ref(entry) not in private_refs]
+        available = [entry for entry in entries if is_available(entry) and entry_ref(entry) in public_refs]
         if available:
             entry = random.choice(available)
             entry["reserved"] = True
@@ -321,7 +326,7 @@ def claim():
     entry = state["entry"]
 
     def predicate(e):
-        return is_available(e) and entry_ref(e) not in private_refs
+        return is_available(e) and entry_ref(e) in public_refs
 
     url, final_entry = mint_or_prune(entry, entry_ttl(entry), predicate, "Claim")
     if url is None:
@@ -431,7 +436,7 @@ def claim_from_pool(config):
 @app.route("/api/validate", methods=["POST"])
 @limiter.limit("30/minute")
 def validate():
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     uid = body.get("uid")
     url = body.get("url", "")
     entries = poolstore.load(POOL_FILE)
@@ -493,7 +498,7 @@ def validate():
 @limiter.limit("10/minute")
 def reconnect():
     """Stored ?token= URLs idle out (~60min), so re-mint a fresh session with the VM's current IP."""
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     uid = body.get("uid")
     url = body.get("url", "")
     entry = find_entry(poolstore.load(POOL_FILE), uid, url)
@@ -533,7 +538,7 @@ def reconnect():
 @app.route("/api/release", methods=["POST"])
 @limiter.limit("10/minute")
 def release():
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     uid = body.get("uid")
     url = body.get("url", "")
     state = {}
@@ -639,7 +644,7 @@ def run_redeem_provision(ticket, config):
 @app.route("/api/redeem", methods=["POST"])
 @limiter.limit("10/minute")
 def redeem():
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     config = find_pool_by_code(body.get("code"))
     if config is None:
         return jsonify(detail="Unknown code."), 404
@@ -663,7 +668,8 @@ def admin_required(f):
         if not ADMIN_PASSWORD:
             return jsonify(detail="ADMIN_PASSWORD is not set on the server."), 503
         auth = request.authorization
-        if not auth or not hmac.compare_digest(auth.password, ADMIN_PASSWORD):
+        password = (auth.password or "") if auth else ""
+        if not auth or not hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode()):
             return jsonify(detail="Authentication required."), 401, {
                 "WWW-Authenticate": 'Basic realm="Admin"'
             }
@@ -742,7 +748,7 @@ def admin_pool():
 @limiter.limit(ADMIN_LIMIT)
 @admin_required
 def admin_provision():
-    body = request.get_json(silent=True) or {}
+    body = {k: v for k, v in json_body().items() if k not in provision.GLOBAL_FIELDS}
     try:
         config = provision.build_config(body)
         provision.require_template_fields(config)
@@ -760,6 +766,7 @@ def admin_provision():
 
     job = start_job("provision", provision.run_parallel_provisioning, config, count, pool_code=normalize_code(config.get("pool_code")))
     if job is None:
+        poolstore.update(CONFIGS_FILE, lambda cs: {k: v for k, v in cs.items() if k != config["pool_code"]}, dict)
         return jsonify(detail="A provision job is already running."), 409
     return jsonify(job_id=job["id"])
 
@@ -808,12 +815,12 @@ def admin_pools():
 @limiter.limit(ADMIN_LIMIT)
 @admin_required
 def admin_update_pool(code):
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     saved = load_configs().get(code)
     if saved is None:
         return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
 
-    overrides = {k: v for k, v in body.items() if k != "pool_code" and v not in (None, "")}
+    overrides = {k: v for k, v in body.items() if k != "pool_code" and k not in provision.GLOBAL_FIELDS and v not in (None, "")}
     try:
         config = provision.build_config({**saved, **overrides})
         provision.require_template_fields(config)
@@ -860,7 +867,7 @@ def admin_delete_pool(code):
 @limiter.limit(ADMIN_LIMIT)
 @admin_required
 def admin_redeploy():
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     code = body.get("code")
     config = load_configs().get(code)
     if config is None:
@@ -903,7 +910,7 @@ def admin_redeploy():
 @limiter.limit(ADMIN_LIMIT)
 @admin_required
 def admin_destroy():
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     mode = body.get("mode")
     if mode not in ("all", "specific"):
         return jsonify(detail="mode must be 'all' or 'specific'."), 400
@@ -923,7 +930,7 @@ def admin_destroy():
 @limiter.limit(ADMIN_LIMIT)
 @admin_required
 def admin_extend():
-    body = request.get_json(silent=True) or {}
+    body = json_body()
     hours = body.get("hours")
     if not isinstance(hours, int) or isinstance(hours, bool):
         return jsonify(detail="hours must be an integer."), 400
