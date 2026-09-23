@@ -12,14 +12,9 @@ APP_DIR="${APP_DIR:-/opt/workshop-vm}"
 GUAC_STACK_DIR="${GUAC_STACK_DIR:-${APP_DIR}/guacamole_stack}"
 REPO_CLONE_URL="${REPO_CLONE_URL:-https://github.com/hnasheralneam/workshop-vm-distribution.git}"
 
-# Version tag for the Guacamole stack + initdb generation
+# Version tag for the Guacamole stack
 GUAC_IMAGE_TAG="${GUAC_IMAGE_TAG:-guacamole/guacamole:1.6.0}"
 GUAC_GUACD_TAG="${GUAC_GUACD_TAG:-guacamole/guacd:1.6.0}"
-
-# Guacamole Postgres
-GUAC_DB_NAME="${GUAC_DB_NAME:-guacamole_db}"
-GUAC_DB_USER="${GUAC_DB_USER:-guacamole_user}"
-GUAC_DB_PASS="${GUAC_DB_PASS:-WorkshopDBPass123!}"
 
 # random secret key
 GUAC_JSON_KEY="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-32)"
@@ -74,22 +69,14 @@ module_system_pkgs() {
 }
 
 # ---------------------------------------------------------------------------
-# 02 · Guacamole compose stack (guacd + postgres + guacamole) + JSON auth
+# 02 · Guacamole compose stack (guacd + guacamole) + JSON auth
 # ---------------------------------------------------------------------------
 module_guac_compose() {
-  local initdb_dst="$GUAC_STACK_DIR/initdb.sql"
-  # Generate the Postgres schema
-  docker run --rm "$GUAC_IMAGE_TAG" /opt/guacamole/bin/initdb.sh --postgresql \
-    > "$initdb_dst"
-  [[ -s "$initdb_dst" ]] || { echo "initdb.sql generation failed" >&2; return 1; }
   mkdir -p "$GUAC_STACK_DIR/guacamole_home/extensions"
 
   # The stock guacamole:1.6.0 image auto-links guacamole-auth-json.jar into
   # the runtime home when JSON_SECRET_KEY is set
-  sed -e "s|__GUAC_DB_NAME__|${GUAC_DB_NAME}|g" \
-      -e "s|__GUAC_DB_USER__|${GUAC_DB_USER}|g" \
-      -e "s|__GUAC_DB_PASS__|${GUAC_DB_PASS}|g" \
-      -e "s|__GUAC_JSON_KEY__|${GUAC_JSON_KEY}|g" \
+  sed -e "s|__GUAC_JSON_KEY__|${GUAC_JSON_KEY}|g" \
       "$SCRIPT_DIR/../guacamole-docker-compose.yaml" > "$GUAC_STACK_DIR/compose.yaml"
 }
 
@@ -193,7 +180,7 @@ module_env
 module_systemd
 
 log "Deployment complete."
-log "  Portal on :${PORT:-5000} (students) + :8080 guac gui (guacamole/guacamole)"
+log "  Portal on :${PORT:-5000} (students) + :8080 guacamole (JSON auth only, no login accounts)"
 log "  .env: $APP_DIR/workshop-vm-distribution/.env"
 echo "GUAC_JSON_KEY_HINT=$GUAC_JSON_KEY"
 if [[ -n "${ADMIN_PASSWORD_GENERATED:-}" ]]; then
