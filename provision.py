@@ -10,6 +10,7 @@ import socket
 import requests
 import os
 import re
+import ipaddress
 from pathlib import Path
 
 import applog
@@ -47,12 +48,20 @@ class VMNotFoundError(RuntimeError):
     pass
 
 
+class CloneError(RuntimeError):
+    def __init__(self, vmid, exc):
+        super().__init__(str(exc))
+        self.vmid = vmid
+
+
 def _looks_like_missing_vm(exc):
     status = getattr(exc, "status_code", None)
     text = str(exc).lower()
     return status == 500 and ("does not exist" in text or "no such" in text)
 
-VERIFY_SSL = os.getenv("VERIFY_SSL", "false").lower() in ("true", "1", "yes")
+VERIFY_SSL = os.getenv("PROXMOX_CA_BUNDLE") or os.getenv("VERIFY_SSL", "false").lower() in ("true", "1", "yes")
+
+VM_SUBNETS = [ipaddress.ip_network(n.strip()) for n in os.getenv("VM_SUBNETS", "").split(",") if n.strip()]
 
 RECONNECT_IP_TIMEOUT = 30
 
@@ -212,6 +221,9 @@ def get_vm_ip(proxmox, config, vmid, timeout=120):
                         if ip.startswith("127.") or ip.startswith("169.254") or ip.startswith("172.17"):
                             continue
 
+                        if VM_SUBNETS and not any(ipaddress.ip_address(ip) in net for net in VM_SUBNETS):
+                            continue
+
                         return ip
         except Exception:
             pass
@@ -260,7 +272,7 @@ def allocate_vmid(proxmox, node):
     global last_allocated_vmid
     with vmid_lock:
         vmid = max(int(proxmox.cluster.nextid.get()), last_allocated_vmid + 1)
-        used = {vm["vmid"] for vm in node.qemu.get()}
+        used = {vm["vmid"] for vm in proxmox.cluster.resources.get(type="vm")}
         while vmid in used:
             vmid += 1
         last_allocated_vmid = vmid
@@ -277,7 +289,7 @@ def clone_template(proxmox, config, student_id, log):
             return vmid, upid
         except Exception as exc:
             if attempt == 2 or "already exists" not in str(exc).lower():
-                raise
+                raise CloneError(vmid, exc) from exc
 
 
 def provision_worker(proxmox, config, student_id, log):
@@ -302,6 +314,16 @@ def provision_worker(proxmox, config, student_id, log):
         guac_url, expires_at = generate_guac_url(config, vm_ip, student_id)
         return vmid, student_id, guac_url, expires_at
     except Exception as exc:
+        if vmid is None and isinstance(exc, CloneError):
+            vmid = exc.vmid
+            deadline = time.time() + 900
+            while time.time() < deadline:
+                try:
+                    if not node.qemu(vmid).config.get().get("lock"):
+                        break
+                except Exception:
+                    break
+                time.sleep(5)
         log(f"[{vmid}] Provision failed: {exc}. Cleaning up VM...")
         if upid:
             try:

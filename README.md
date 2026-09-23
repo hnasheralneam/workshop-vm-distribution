@@ -20,7 +20,8 @@ cp .env.example .env
 
 Edit `.env` with your Proxmox and Guacamole details:
 
-- `PROXMOX_URL`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_SECRET`, `PROXMOX_NODE`, `VERIFY_SSL`
+- `PROXMOX_URL`, `PROXMOX_USER`, `PROXMOX_TOKEN_NAME`, `PROXMOX_TOKEN_SECRET`, `PROXMOX_NODE`, `VERIFY_SSL`, `PROXMOX_CA_BUNDLE`
+- `VM_SUBNETS`: the CIDR(s) student VMs get addresses in. VM IPs come from the guest agent, which the student controls, so without this a student can point Guacamole at any host guacd can reach
 - `GUACAMOLE_URL`, `GUACAMOLE_INTERNAL_URL`, `GUACAMOLE_KEY`
 - `URL_OUTPUT_FILE`, `ADMIN_PASSWORD`, `LOG_FILE`, `PORT`
 - `BIND_HOST`, `TRUSTED_PROXY_HOPS`: behind a reverse proxy or tunnel on the same host, set `BIND_HOST=127.0.0.1` and `TRUSTED_PROXY_HOPS=1`. Leave `TRUSTED_PROXY_HOPS=0` when the portal is exposed directly, otherwise clients can spoof `X-Forwarded-For` to dodge rate limits
@@ -56,4 +57,6 @@ You create pools with the New pool dialog: template, access method, VM count, VM
 Below the pools is the live VM table (grouped by pool) with destroy actions for selected or all VMs, extend for selected VMs, plus a job log while provisioning or destroying runs. A View server logs button at the bottom of the page opens the last 1000 lines of `server.log` in a modal with a search box that filters lines as you type.
 
 ## Notes
+Prefer a least-privilege Proxmox API token over `root@pam`: a dedicated user with `PVEVMAdmin` on the workshop VMs and template plus `Datastore.AllocateSpace` on the clone storage (and `SDN.Use` on the bridge on PVE 8+) is the usual starting point; confirm with a test deploy. Set `PROXMOX_CA_BUNDLE` so the token isn't sent over unverified TLS.
+
 State lives in `pool.json` (claims + per-VM credentials) and `configs.json` (saved pools, keyed by pool code); both are gitignored. On startup the server re-keys `configs.json` by pool code (regenerating any duplicates) and migrates `pool.json` entries that still reference pools by name. Server, provisioning, and teardown output also goes to `server.log`; set `LOG_FILE` to change the location.
