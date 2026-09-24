@@ -148,12 +148,15 @@ module_systemd() {
   local app_root="$APP_DIR/workshop-vm-distribution"
   id -u workshop-vm >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin workshop-vm
   chown -R workshop-vm:workshop-vm "$app_root"
+  chmod 755 "$APP_DIR"
   sed -e "s|__APP_ROOT__|$app_root|g" -e "s|__PORT__|$PORT|g" \
     "$SCRIPT_DIR/workshop-vm.service" > /etc/systemd/system/workshop-vm.service
   chmod 644 /etc/systemd/system/workshop-vm.service
   systemctl daemon-reload
   systemctl enable workshop-vm
   systemctl restart workshop-vm
+  sleep 5
+  systemctl is-active --quiet workshop-vm || { journalctl -u workshop-vm -n 20 --no-pager >&2; echo "workshop-vm failed to start" >&2; return 1; }
   log "portal: http://$HOSTNAME:$PORT  admin: /admin"
 }
 
