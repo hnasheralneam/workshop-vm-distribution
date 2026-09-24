@@ -129,7 +129,6 @@ write_env() {
     echo "GUACAMOLE_INTERNAL_URL=\"$INTERNAL_GUAC_URL\""
     echo "GUACAMOLE_KEY=\"$GUAC_JSON_KEY\""
     echo
-    echo "URL_OUTPUT_FILE=\"pool.json\""
     echo "PORT=$PORT"
     echo "LOG_FILE=\"server.log\""
     if [[ -n "$ADMIN_PASSWORD" ]]; then echo "ADMIN_PASSWORD=\"$ADMIN_PASSWORD\""; fi

@@ -10,7 +10,6 @@ import socket
 import requests
 import os
 import re
-import ipaddress
 from pathlib import Path
 
 import applog
@@ -59,17 +58,12 @@ def _looks_like_missing_vm(exc):
     text = str(exc).lower()
     return status == 500 and ("does not exist" in text or "no such" in text)
 
-VERIFY_SSL = os.getenv("PROXMOX_CA_BUNDLE") or os.getenv("VERIFY_SSL", "false").lower() in ("true", "1", "yes")
-
-VM_SUBNETS = [ipaddress.ip_network(n.strip()) for n in os.getenv("VM_SUBNETS", "").split(",") if n.strip()]
+VERIFY_SSL = os.getenv("VERIFY_SSL", "false").lower() in ("true", "1", "yes")
 
 RECONNECT_IP_TIMEOUT = 30
 
 
 def default_config():
-    url_output_file = os.getenv("URL_OUTPUT_FILE", "pool.json")
-    if not os.path.isabs(url_output_file):
-        url_output_file = str(Path(__file__).parent / url_output_file)
     return {
         "proxmox_url": os.getenv("PROXMOX_URL"),
         "proxmox_user": os.getenv("PROXMOX_USER"),
@@ -84,7 +78,7 @@ def default_config():
         "guacamole_internal_url": os.getenv("GUACAMOLE_INTERNAL_URL") or os.getenv("GUACAMOLE_URL"),
         "guacamole_key": os.getenv("GUACAMOLE_KEY"),
         "guac_link_ttl_seconds": None,
-        "url_output_file": url_output_file,
+        "url_output_file": str(Path(__file__).parent / "pool.json"),
         "vm_count": None,
         "pool_name": "",
         "pool_code": "",
@@ -219,9 +213,6 @@ def get_vm_ip(proxmox, config, vmid, timeout=120):
                         ip = ip_info['ip-address']
 
                         if ip.startswith("127.") or ip.startswith("169.254") or ip.startswith("172.17"):
-                            continue
-
-                        if VM_SUBNETS and not any(ipaddress.ip_address(ip) in net for net in VM_SUBNETS):
                             continue
 
                         return ip

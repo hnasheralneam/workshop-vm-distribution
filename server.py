@@ -15,7 +15,6 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_limiter import Limiter
 from flask_limiter.errors import RateLimitExceeded
 from flask_limiter.util import get_remote_address
-from werkzeug.middleware.proxy_fix import ProxyFix
 
 import applog
 import destroy
@@ -30,11 +29,8 @@ CONFIGS_FILE = BASE_DIR / "configs.json"
 REAP_INTERVAL_SECONDS = 60
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 MAX_VMS = int(os.getenv("MAX_VMS", "2"))
-TRUSTED_PROXY_HOPS = int(os.getenv("TRUSTED_PROXY_HOPS", "0"))
 
 app = Flask(__name__, static_folder=None)
-if TRUSTED_PROXY_HOPS:
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=TRUSTED_PROXY_HOPS, x_proto=TRUSTED_PROXY_HOPS)
 limiter = Limiter(app=app, key_func=get_remote_address, default_limits=[])
 ADMIN_LIMIT = "60/minute"
 
