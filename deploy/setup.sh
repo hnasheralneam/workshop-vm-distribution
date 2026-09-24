@@ -43,7 +43,8 @@ mkdir -p "$APP_DIR" "$GUAC_STACK_DIR"
 log() { echo "==> $*"; }
 
 ask_var() {
-  local name="$1" label="$2" secret="${3:-}" input="" prompt="$label"
+  local name="$1" label="$2" secret="${3:-}" input=""
+  local prompt="$label"
   [[ -t 0 ]] || return 0
   if [[ -n "$secret" ]]; then
     read -rs -p "$prompt: " input; echo
