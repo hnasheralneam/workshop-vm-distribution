@@ -869,7 +869,7 @@ def admin_delete_pool(code):
 def admin_redeploy():
     body = json_body()
     code = body.get("code")
-    config = load_configs().get(code)
+    config = load_configs().get(code) if isinstance(code, str) else None
     if config is None:
         return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
 
