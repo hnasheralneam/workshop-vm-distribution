@@ -74,6 +74,7 @@ module_system_pkgs() {
 # ---------------------------------------------------------------------------
 module_guac_compose() {
   mkdir -p "$GUAC_STACK_DIR/guacamole_home/extensions"
+  chmod 755 "$GUAC_STACK_DIR/guacamole_home" "$GUAC_STACK_DIR/guacamole_home/extensions"
 
   # The stock guacamole:1.6.0 image auto-links guacamole-auth-json.jar into
   # the runtime home when JSON_SECRET_KEY is set
