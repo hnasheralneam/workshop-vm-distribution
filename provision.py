@@ -61,6 +61,7 @@ def _looks_like_missing_vm(exc):
     return status == 500 and ("does not exist" in text or "no such" in text)
 
 VERIFY_SSL = os.getenv("VERIFY_SSL", "false").lower() in ("true", "1", "yes")
+WORKSHOP_POOL = os.getenv("WORKSHOP_POOL", "")
 
 RECONNECT_IP_TIMEOUT = 30
 
@@ -307,7 +308,13 @@ def clone_template(proxmox, config, student_id, log):
         vmid = allocate_vmid(proxmox, node)
         try:
             log(f"[{vmid}] Cloning template...")
-            upid = node.qemu(config["template_vm_id"]).clone.post(newid=vmid, name=f"workshop-{student_id}", full=0)
+            # sometimes, if the pool is not defined, permissions issues will ensure
+            upid = node.qemu(config["template_vm_id"]).clone.post(
+                    newid=vmid,
+                    name=f"workshop-{student_id}",
+                    full=0,
+                    **({"pool": WORKSHOP_POOL} if WORKSHOP_POOL else {}),
+            )
             return vmid, upid
         except Exception as exc:
             if attempt == 2 or "already exists" not in str(exc).lower():
