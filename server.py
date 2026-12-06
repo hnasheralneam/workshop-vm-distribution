@@ -47,7 +47,7 @@ ADMIN_LIMIT = "60/minute"
 
 ticket_lock = threading.Lock()
 job_lock = threading.Lock()
-jobs = {"provision": None, "destroy": None}
+jobs = {"provision": None, "destroy": None, "pause": None, "resume": None}
 
 
 @app.errorhandler(RateLimitExceeded)
@@ -68,6 +68,21 @@ def is_available(entry):
 
 def entry_ref(entry):
     return entry.get("pool_code") or entry.get("pool")
+
+
+def pool_config(code):
+    return load_configs().get(code) or {}
+
+
+def pool_paused(code):
+    return bool(pool_config(code).get("paused_at"))
+
+
+def paused_response(back_url=""):
+    return jsonify(valid=False, paused=True,
+                   detail="The organizers have paused this competition. "
+                          "Your VM and score are safe; access returns when "
+                          "they resume.", back_url=back_url), 423
 
 
 def identity_match(entry, uid, url):
@@ -382,7 +397,11 @@ def reap_expired_vms():
             continue
         if any(is_expired(entry) for entry in entries):
             try:
-                results = destroy.run_teardown(destroy.build_config(), mode="expired")
+                paused_codes = {code for code, cfg in load_configs().items()
+                                if cfg.get("paused_at")}
+                results = destroy.run_teardown(
+                    destroy.build_config(), mode="expired",
+                    skip_pool_codes=paused_codes)
                 applog.log.info(f"Reaper: destroyed {len(results)} expired VM(s)")
             except Exception as exc:
                 applog.log.info(f"Reaper: teardown failed, will retry next cycle: {exc}")
@@ -512,6 +531,10 @@ def run_claim_wait(ticket, config):
     state = {}
     try:
         while True:
+            if pool_paused(code):
+                set_ticket(ticket, status="error",
+                           detail="The organizers have paused this competition.")
+                return
             running = provision_running_for(code)
             state = {}
 
@@ -595,6 +618,10 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
 def claim_from_pool(config, prebind=None):
     code = normalize_code(config.get("pool_code"))
     pool_name = config_pool_name(config)
+    if pool_paused(code):
+        return jsonify(detail="The organizers have paused this competition. "
+                              "Your VM and score are safe; claiming returns "
+                              "when they resume.", paused=True), 423
     state = {}
 
     def reserve(entries):
@@ -649,6 +676,8 @@ def validate():
     entry = find_entry(entries, uid, url)
     if entry is None or entry.get("released"):
         return jsonify(valid=False)
+    if pool_paused(entry_ref(entry)):
+        return paused_response((entry.get("prebind") or {}).get("back_url", ""))
     if not entry.get("claimed"):
         return jsonify(valid=False, expired=is_expired(entry))
     if not is_expired(entry):
@@ -712,6 +741,8 @@ def reconnect():
     entry = find_entry(poolstore.load(POOL_FILE), uid, url)
     if entry is None:
         return jsonify(valid=False), 404
+    if pool_paused(entry_ref(entry)):
+        return paused_response((entry.get("prebind") or {}).get("back_url", ""))
     if not entry.get("claimed"):
         if is_expired(entry):
             return jsonify(valid=False, expired=True), 410
@@ -807,6 +838,11 @@ def find_pool_by_code(code):
 
 def run_redeem_provision(ticket, config):
     vmid = None
+    code = normalize_code(config.get("pool_code"))
+    if pool_paused(code):
+        set_ticket(ticket, status="error",
+                   detail="The organizers have paused this competition.")
+        return
 
     def log(message):
         applog.log.info(message)
@@ -898,6 +934,9 @@ def prebind_update():
     entry = next((e for e in poolstore.load(POOL_FILE) if e.get("uid") == uid), None)
     if entry is None:
         return jsonify(detail="No machine with that uid."), 404
+    if pool_paused(entry_ref(entry)):
+        return jsonify(detail="The organizers have paused this competition.",
+                       paused=True), 423
     if (entry.get("prebind") or {}).get("done"):
         return jsonify(ok=True, ignored="already joined")
     attach_prebind(uid, {"code": code,
@@ -916,6 +955,8 @@ def open_vm(uid):
     if entry is None:
         return jsonify(valid=False, detail="This VM is no longer available."), 404
     prebind = entry.get("prebind") if isinstance(entry.get("prebind"), dict) else {}
+    if pool_paused(entry_ref(entry)):
+        return paused_response(prebind.get("back_url", ""))
     if not entry.get("claimed") or is_expired(entry):
         return jsonify(valid=False, expired=True,
                        detail="This VM has expired. Go back to the competition page and get a new one.",
@@ -1097,6 +1138,7 @@ def admin_pool():
             "os": config_os(config) if config else None,
             "claimed": entry.get("claimed") or entry.get("reserved"),
             "expired": is_expired(entry),
+            "paused": bool(entry.get("paused")),
             "expires_at": entry.get("expires_at"),
         })
     return jsonify(entries)
@@ -1176,6 +1218,9 @@ def admin_pools():
             "in_use": stats.get(code, {}).get("in_use", 0),
             "last_used": stats.get(code, {}).get("last_used", 0),
             "count": cfg.get("vm_count", 5),
+            "paused": bool(cfg.get("paused_at")),
+            "paused_at": cfg.get("paused_at"),
+            "pause_state": cfg.get("pause_state"),
             "config": {k: v for k, v in cfg.items() if k not in provision.SECRET_FIELDS},
         }
         for code, cfg in sorted(configs.items(), key=lambda item: ref_label(configs, item[0]))
@@ -1191,6 +1236,9 @@ def admin_update_pool(code):
     saved = load_configs().get(code)
     if saved is None:
         return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
+    if pool_paused(code):
+        return jsonify(detail="This pool is paused; resume it before "
+                              "reconfiguring it.", paused=True), 423
 
     overrides = {k: v for k, v in body.items() if k != "pool_code" and k not in provision.GLOBAL_FIELDS and v not in (None, "")}
     try:
@@ -1249,6 +1297,9 @@ def admin_redeploy():
     config = load_configs().get(code) if isinstance(code, str) else None
     if config is None:
         return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
+    if pool_paused(code):
+        return jsonify(detail="This pool is paused; resume it before "
+                              "deploying more VMs.", paused=True), 423
 
     count = body.get("count")
     try:
@@ -1332,6 +1383,188 @@ def admin_extend():
     if "entry" not in state:
         return jsonify(detail=f"No VM with vmid {vmid!r}, or it is being destroyed."), 404
     return jsonify(vmid=vmid, expires_at=state["entry"]["expires_at"])
+
+
+def _pause_pool_state(code, **fields):
+    def update(configs):
+        config = configs.get(code)
+        if config is not None:
+            config.update(fields)
+        return configs
+    poolstore.update(CONFIGS_FILE, update, dict)
+
+
+def _mark_pause_entry(vmid, paused, paused_at=None, mode=None):
+    def update(entries):
+        for entry in entries:
+            if entry.get("vmid") == vmid:
+                if paused:
+                    entry["paused"] = True
+                    entry["paused_at"] = paused_at
+                    entry["pause_mode"] = mode
+                else:
+                    entry.pop("paused", None)
+                    entry.pop("paused_at", None)
+                    entry.pop("pause_mode", None)
+        return entries
+    poolstore.update(POOL_FILE, update)
+
+
+def _pause_target(code):
+    config = load_configs().get(code)
+    if config is None:
+        raise RuntimeError(f"No saved configuration for pool {code!r}.")
+    return config, provision.build_config(config)
+
+
+def pause_worker(code, mode, todisk, paused_at, log=applog.log.info):
+    config, target = _pause_target(code)
+    proxmox = provision.get_proxmox_client(target)
+    node = proxmox.nodes(target["proxmox_node"])
+    entries = [e for e in poolstore.load(POOL_FILE)
+               if entry_ref(e) == code and not e.get("destroying")]
+    errors = []
+    if not entries:
+        log(f"Pool {code}: no VMs to cut")
+    for entry in entries:
+        vmid = entry.get("vmid")
+        try:
+            state = node.qemu(vmid).status.current.get().get("status")
+            if state == "running":
+                if mode == "stop":
+                    upid = node.qemu(vmid).status.stop.post()
+                else:
+                    upid = node.qemu(vmid).status.suspend.post(todisk=1 if todisk else 0)
+                provision.wait_for_task(node, upid, timeout=300)
+                log(f"[{vmid}] {'stopped' if mode == 'stop' else 'suspended'} "
+                    f"({'disk' if todisk else 'ram'})")
+            else:
+                log(f"[{vmid}] already {state}; marked paused")
+            _mark_pause_entry(vmid, True, paused_at, mode)
+        except Exception as exc:
+            errors.append(f"{vmid}: {exc}")
+            log(f"[{vmid}] pause failed: {exc}")
+    if errors:
+        _pause_pool_state(code, pause_state="cut_failed")
+        raise RuntimeError("; ".join(errors)[:1500])
+    _pause_pool_state(code, pause_state="paused")
+    log(f"Pool {code}: all VMs cut")
+
+
+def resume_worker(code, paused_s, log=applog.log.info):
+    config, target = _pause_target(code)
+    proxmox = provision.get_proxmox_client(target)
+    node = proxmox.nodes(target["proxmox_node"])
+    entries = [e for e in poolstore.load(POOL_FILE)
+               if entry_ref(e) == code and e.get("paused")
+               and not e.get("destroying")]
+    errors = []
+    for entry in entries:
+        vmid = entry.get("vmid")
+        mode = entry.get("pause_mode") or config.get("pause_mode") or "suspend"
+        try:
+            state = node.qemu(vmid).status.current.get().get("status")
+            if state in ("paused", "suspended") or (state == "stopped" and mode == "suspend"):
+                try:
+                    upid = node.qemu(vmid).status.resume.post()
+                    provision.wait_for_task(node, upid, timeout=300)
+                    log(f"[{vmid}] resumed")
+                except Exception as exc:
+                    if state != "stopped":
+                        raise
+                    upid = node.qemu(vmid).status.start.post()
+                    provision.wait_for_task(node, upid, timeout=300)
+                    log(f"[{vmid}] resume failed ({exc}); started fresh")
+            elif state == "stopped":
+                upid = node.qemu(vmid).status.start.post()
+                provision.wait_for_task(node, upid, timeout=300)
+                log(f"[{vmid}] started")
+            else:
+                log(f"[{vmid}] already {state}")
+
+            def clear(entries, vmid=vmid):
+                for e in entries:
+                    if e.get("vmid") == vmid:
+                        e.pop("paused", None)
+                        e.pop("paused_at", None)
+                        e.pop("pause_mode", None)
+                        if paused_s and e.get("expires_at") is not None:
+                            e["expires_at"] = max(float(e["expires_at"]),
+                                                  time.time()) + float(paused_s)
+                return entries
+            poolstore.update(POOL_FILE, clear)
+        except Exception as exc:
+            errors.append(f"{vmid}: {exc}")
+            log(f"[{vmid}] resume failed: {exc}")
+    if errors:
+        _pause_pool_state(code, pause_state="resume_failed")
+        raise RuntimeError("; ".join(errors)[:1500])
+    _pause_pool_state(code, paused_at=None, pause_state="none", pause_mode=None)
+    log(f"Pool {code}: resumed")
+
+
+def _pool_job_running(code):
+    with job_lock:
+        return any(job and job.get("status") == "running"
+                   and job.get("pool_code") == code for job in jobs.values())
+
+
+@app.route("/api/admin/pools/<code>/pause", methods=["POST"])
+@limiter.limit(ADMIN_LIMIT)
+@admin_required
+def admin_pause_pool(code):
+    code = normalize_code(code)
+    config = load_configs().get(code)
+    if config is None:
+        return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
+    body = json_body()
+    mode = str(body.get("mode") or "suspend").lower()
+    if mode not in ("suspend", "stop"):
+        return jsonify(detail="mode must be 'suspend' or 'stop'."), 400
+    todisk = bool(body.get("todisk", True))
+    try:
+        paused_at = float(config.get("paused_at")
+                          or body.get("paused_at") or time.time())
+    except (TypeError, ValueError):
+        paused_at = time.time()
+    _pause_pool_state(code, paused_at=paused_at, pause_mode=mode,
+                      pause_state="pausing")
+    if _pool_job_running(code):
+        return jsonify(detail="A job is already running for this pool; the "
+                              "pool is marked paused and the cut will retry."), 409
+    job = start_job("pause", pause_worker, code, mode, todisk, paused_at,
+                    pool_code=code)
+    if job is None:
+        return jsonify(detail="A pause job is already running."), 409
+    return jsonify(job_id=job["id"], paused_at=paused_at, status="running")
+
+
+@app.route("/api/admin/pools/<code>/resume", methods=["POST"])
+@limiter.limit(ADMIN_LIMIT)
+@admin_required
+def admin_resume_pool(code):
+    code = normalize_code(code)
+    config = load_configs().get(code)
+    if config is None:
+        return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
+    paused_at = config.get("paused_at")
+    if not paused_at:
+        return jsonify(already=True, status="done", paused_s=0), 200
+    body = json_body()
+    try:
+        paused_s = float(body.get("paused_s")
+                         if body.get("paused_s") is not None
+                         else max(0.0, time.time() - float(paused_at)))
+    except (TypeError, ValueError):
+        paused_s = max(0.0, time.time() - float(paused_at))
+    paused_s = max(0.0, paused_s)
+    if _pool_job_running(code):
+        return jsonify(detail="A job is already running for this pool."), 409
+    _pause_pool_state(code, pause_state="resuming")
+    job = start_job("resume", resume_worker, code, paused_s, pool_code=code)
+    if job is None:
+        return jsonify(detail="A resume job is already running."), 409
+    return jsonify(job_id=job["id"], status="running", paused_s=paused_s)
 
 
 @app.route("/api/admin/job")

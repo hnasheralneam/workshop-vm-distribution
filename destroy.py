@@ -78,7 +78,8 @@ def load_pool(pool_output_file):
     return []
 
 
-def run_teardown(config, mode="all", vmids=None, log=applog.log.info):
+def run_teardown(config, mode="all", vmids=None, log=applog.log.info,
+                 skip_pool_codes=()):
     """mode: 'all', 'expired', or 'specific' (vmids required for 'specific')."""
     proxmox = get_proxmox_client(config)
     pool_output_file = config["url_output_file"]
@@ -97,8 +98,12 @@ def run_teardown(config, mode="all", vmids=None, log=applog.log.info):
         live_vmids = {vm['vmid'] for vm in target_vms}
         picked = set()
 
+        paused = {str(code) for code in (skip_pool_codes or ())}
+
         def mark(entries):
             for entry in entries:
+                if entry.get('pool_code') in paused or entry.get('pool') in paused:
+                    continue
                 if entry.get('vmid') in live_vmids and not entry.get('reserved') and entry.get('expires_at') is not None and entry['expires_at'] < now:
                     entry['destroying'] = True
                     picked.add(entry['vmid'])

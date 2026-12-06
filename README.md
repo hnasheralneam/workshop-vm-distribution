@@ -55,6 +55,39 @@ You create pools with the New pool dialog: a name and group, the template (acces
 
 Below the pools is the live VM table (grouped by pool) with destroy actions for selected or all VMs, extend for selected VMs, plus a job log while provisioning or destroying runs. A View server logs button at the bottom of the page opens the last 1000 lines of `server.log` in a modal with a search box that filters lines as you type.
 
+## Pause / resume a pool (competition break)
+
+The huitzilopochtli engine can freeze a whole competition and cut VM access for
+a between-period break, then give the same VMs and scores back. The portal owns
+the cut because it holds the Proxmox credentials and the VM/claim state; the
+engine owns scoring and calls these endpoints.
+
+- `POST /api/admin/pools/<code>/pause` body
+  `{"mode": "suspend"|"stop", "todisk": true, "paused_at": <epoch>}` — marks the
+  pool paused immediately (new claims, opens, reconnects and pre-deploys are
+  refused with 423), starts a pause job, and suspends/stops every VM in the
+  pool. `suspend` (default, to disk) preserves the guest state; `stop` is a
+  harder reset that can lose in-memory state. Returns `{job_id, paused_at}`;
+  poll `GET /api/admin/job/<job_id>`.
+- `POST /api/admin/pools/<code>/resume` body `{"paused_s": <seconds>}` — resumes
+  or starts every paused VM, extends each claim's `expires_at` by the pause,
+  clears the paused flag, and returns the job. The pool stays gated until the
+  job finishes.
+- While paused the reaper skips the pool, so no VM is destroyed; claims/opens
+  return `423`; admin `redeploy`/pool edits are refused; admin destroy/delete
+  still work for teardown.
+- Both endpoints are idempotent and need the same `ADMIN_PASSWORD` Basic auth
+  the engine already uses. The pause job suspends in place; it never deletes or
+  re-clones anything.
+- Existing Guacamole sessions are cut from the guest side by the suspend; new
+  sessions are refused by the gates. An explicit Guacamole admin-token close is
+  optional and not required.
+
+The engine's `Pause competition` / `Resume competition` actions call these
+endpoints automatically, keep their own scoring freeze active until the cut is
+complete, and retry a failed portal call. See `RANKED_COMPETITION.md` (huitz)
+for the full contract.
+
 ## Notes
 Prefer a least-privilege Proxmox API token over `root@pam`: a dedicated user with `PVEVMAdmin` on the workshop VMs and template plus `Datastore.AllocateSpace` on the clone storage (and `SDN.Use` on the bridge on PVE 8+) is the usual starting point; confirm with a test deploy.
 
