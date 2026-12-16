@@ -48,6 +48,30 @@ You can deploy the whole stack with the deploy script: `sudo bash deploy/setup.s
 ## Student portal
 The main page shows one button per saved pool; picking one claims a free VM from that pool and redirects to its Guacamole session. Claim links (`/claim?code=CODE`) identify a pool by code alone and claim (or provision) immediately on load. When a claim lands on a pool with none free and the pool is a dispenser, a fresh VM is provisioned on the spot while the page shows progress, then redirects. The "Enter code" button is an alternate way to claim: type a pool's code and you get a machine from that pool without picking it by name. Pools with no free VMs that are not dispensers don't show a button. Private pools are hidden from the page entirely and can only be claimed by entering their code. Each browser can hold up to `MAX_VMS` machines at once (default 2, set it in `.env`). The page lists your machines with per-machine Reconnect and Release buttons: Reconnect re-opens one with a fresh session token, Release immediately destroys it and frees the seat, and an expired machine is swapped for a free replacement from the same pool on the next visit. Every portal load silently re-mints a fresh session link for each held machine (new token, current VM IP), so links keep working after the workshop VMs or Guacamole restart; just reopen the portal. Old links opened directly can still idle out, the portal is the way back in.
 
+### How long a claim lives
+
+A claim runs on `guac_link_ttl_seconds` from its pool's config (2 h by default),
+and the reaper destroys any VM past that clock — **claimed ones included**. A
+box bound to a 3 h run on a pool created with the 2 h default therefore died
+mid-run, with the engine's own clock still showing time left, which is what
+this section is about. A caller that knows the run length (the huitzilopochtli
+engine, when it binds a box to a seat) sends `min_ttl_seconds` on the claim:
+the pool's TTL is a **floor** (never shortened, so existing configs behave
+exactly as before), the request may raise it, and the result is capped at
+`CLAIM_TTL_MAX_SECONDS` (7 days) so a buggy caller cannot park boxes forever.
+The minted Guacamole session gets the same TTL — a link that dies at 2 h
+disconnects a 3 h run just as dead a box does — and the entry records it as
+`claim_ttl_seconds`, so reopens and reconnects of a bound box keep minting
+sessions for the claim's whole life instead of dropping back to the pool
+default. A box swapped in for one that expired mid-claim inherits the original
+claim's TTL. The engine can also extend a clock after the fact
+(`POST /api/admin/extend`, whole hours per VM), and does so from its sweep for
+any bound box whose expiry still lands inside its run. To lift an *existing*
+pool's clock in one call — the repair for a pool created at the 2 h default
+ahead of a longer event — send `min_ttl_seconds` to `PUT /api/admin/pools/<code>`
+as well: it raises `guac_link_ttl_seconds` with the same floor-and-cap rules,
+so nobody has to do hours arithmetic by hand.
+
 ## Admin portal
 The admin page provides a web UI for provisioning and destroying VMs. You can set the `ADMIN_PASSWORD` in `.env`. Saved pools are listed as rows in a single panel, sorted by most recent use or edit, and organized under tabs (all, workshop, challenge, generic) with per-tab counts. The search bar and filters (all, in use, free, dispenser, private) apply within the active tab, and typing in the search box jumps to the all tab. Each row lines up the pool name, claim code (click to copy), OS, group, in-use/total counts, a claim-link copy button and edit button that appear on hover, a lock that toggles the pool between public and private, a delete button, and a one-click Deploy with a VM count (blue for Windows pools, green for Linux). On touch screens the buttons are always visible and the rows stack.
 

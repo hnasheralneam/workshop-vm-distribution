@@ -57,6 +57,15 @@ def rate_limited(exc):
 
 CLAIM_GRACE_SECONDS = 120
 
+#: The portal's own default link TTL, and the FLOOR for every claim: lengthening
+#: a claim clock is allowed, shortening what an operator configured is not.
+DEFAULT_CLAIM_TTL_SECONDS = 7200
+
+#: Ceiling on a caller-supplied claim TTL. A box a run needs for hours is
+#: legitimate; a caller asking for a box forever is a bug, and boxes are the
+#: scarce resource here.
+CLAIM_TTL_MAX_SECONDS = 7 * 24 * 3600
+
 
 def is_expired(entry, grace=0):
     return entry.get("expires_at") is not None and time.time() + grace >= entry["expires_at"]
@@ -107,7 +116,42 @@ def load_configs():
 
 def entry_ttl(entry):
     config = load_configs().get(entry_ref(entry))
-    return (config or {}).get("guac_link_ttl_seconds", 7200)
+    return (config or {}).get("guac_link_ttl_seconds", DEFAULT_CLAIM_TTL_SECONDS)
+
+
+def requested_ttl(body):
+    """A caller's claim-TTL floor from a request body. The scoring engine sends
+    the length of the run it is binding the box to (``min_ttl_seconds``) so a
+    bound box cannot outlive its own clock. Junk is ignored, not an error."""
+    raw = body.get("min_ttl_seconds")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+        return None
+    return int(raw)
+
+
+def stored_claim_ttl(entry):
+    """The TTL this entry's claim was minted with, if it recorded one."""
+    raw = entry.get("claim_ttl_seconds")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        return 0
+    return raw
+
+
+def claim_ttl(entry, requested=None):
+    """Seconds a claim -- and every session minted for it -- should live.
+
+    The pool's ``guac_link_ttl_seconds`` stays the floor, so an existing pool
+    config behaves exactly as it did before this existed. A caller that knows
+    the run length (the engine, at bind) may raise the clock, capped at
+    CLAIM_TTL_MAX_SECONDS; once bound, the entry remembers that TTL so re-mints
+    and reopens keep a session alive as long as the box does. Without it a 3h
+    run on a 2h pool clock lost its VM to the reaper mid-run, with the engine's
+    own clock still showing time left."""
+    floor = entry_ttl(entry)
+    want = max(requested or 0, stored_claim_ttl(entry))
+    if want <= floor:
+        return floor
+    return min(want, max(floor, CLAIM_TTL_MAX_SECONDS))
 
 
 def config_os(config):
@@ -274,6 +318,7 @@ def finalize_reservation(entries, vmid, url, state, ttl):
             entry["claimed"] = True
             entry["url"] = url
             entry["expires_at"] = time.time() + ttl
+            entry["claim_ttl_seconds"] = ttl
             if "uid" not in entry:
                 entry["uid"] = uuid.uuid4().hex
             state["uid"] = entry["uid"]
@@ -282,8 +327,9 @@ def finalize_reservation(entries, vmid, url, state, ttl):
     return entries
 
 
-def finalize_claim(final_entry, url, state):
-    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], url, state, entry_ttl(final_entry)))
+def finalize_claim(final_entry, url, state, requested=None):
+    ttl = claim_ttl(final_entry, requested)
+    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], url, state, ttl))
     return bool(state.get("done"))
 
 
@@ -460,6 +506,7 @@ def types():
 @limiter.limit("10/minute", exempt_when=engine_request)
 def claim():
     body = json_body()
+    min_ttl = requested_ttl(body)
     prebind = parse_prebind(body)
     if body.get("prebind") and prebind is None:
         return jsonify(detail="Invalid prebind payload."), 400
@@ -469,7 +516,7 @@ def claim():
         config = find_pool_by_code(body.get("code"))
         if config is None:
             return jsonify(detail="Unknown code."), 404
-        return claim_from_pool(config, prebind)
+        return claim_from_pool(config, prebind, min_ttl)
 
     configs = load_configs()
     public_refs = {code for code, cfg in configs.items() if not cfg.get("private")}
@@ -493,15 +540,15 @@ def claim():
     def predicate(e):
         return is_available(e) and entry_ref(e) in public_refs
 
-    url, final_entry, transient = mint_or_prune(entry, entry_ttl(entry), predicate, "Claim")
+    url, final_entry, transient = mint_or_prune(entry, claim_ttl(entry, min_ttl), predicate, "Claim")
     if url is None:
         if transient:
             ticket = start_ticket(stage="connecting", prebind=prebind)
-            threading.Thread(target=run_mint_retry, args=(ticket, final_entry, predicate, "Claim"), daemon=True).start()
+            threading.Thread(target=run_mint_retry, args=(ticket, final_entry, predicate, "Claim", min_ttl), daemon=True).start()
             return jsonify(status="provisioning", stage="connecting", ticket=ticket), 202
         return jsonify(detail="VM is not reachable right now. Please contact your instructor."), 502
 
-    if not finalize_claim(final_entry, url, state):
+    if not finalize_claim(final_entry, url, state, min_ttl):
         return jsonify(detail="That machine was just reclaimed. Please try again."), 503
     if prebind and state.get("uid"):
         attach_prebind(state["uid"], prebind)
@@ -526,7 +573,7 @@ def start_ticket(stage="cloning", prebind=None):
     return ticket
 
 
-def run_claim_wait(ticket, config):
+def run_claim_wait(ticket, config, min_ttl=None):
     code = normalize_code(config.get("pool_code"))
     state = {}
     try:
@@ -553,8 +600,8 @@ def run_claim_wait(ticket, config):
                 def predicate(e):
                     return is_available(e) and entry_ref(e) == code
 
-                url, final_entry, transient = mint_or_prune(entry, entry_ttl(entry), predicate, "Claim")
-                if url is not None and finalize_claim(final_entry, url, state):
+                url, final_entry, transient = mint_or_prune(entry, claim_ttl(entry, min_ttl), predicate, "Claim")
+                if url is not None and finalize_claim(final_entry, url, state, min_ttl):
                     set_ticket(ticket, status="ready", url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
                     return
                 if transient and final_entry is not None:
@@ -564,7 +611,7 @@ def run_claim_wait(ticket, config):
             time.sleep(3)
 
         if config.get("dispenser"):
-            threading.Thread(target=run_redeem_provision, args=(ticket, config), daemon=True).start()
+            threading.Thread(target=run_redeem_provision, args=(ticket, config, min_ttl), daemon=True).start()
         else:
             set_ticket(ticket, status="error", detail=f"No VMs available in pool {config_pool_name(config)!r} right now.")
     except Exception as exc:
@@ -578,7 +625,7 @@ def run_claim_wait(ticket, config):
 MINT_RETRY_SECONDS = 600
 
 
-def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
+def run_mint_retry(ticket, entry, pool_predicate, log_prefix, min_ttl=None):
     """Retry minting for a reserved entry in the background after a transient
     failure. Gives up after MINT_RETRY_SECONDS and releases the reservation."""
     vmid = entry["vmid"]
@@ -592,7 +639,7 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
                 set_ticket(ticket, status="error", detail=detail)
                 return
             try:
-                url = provision.mint_session_url(current, entry_ttl(current))
+                url = provision.mint_session_url(current, claim_ttl(current, min_ttl))
             except provision.VMNotFoundError:
                 prune_removed(log_prefix, current)
                 set_ticket(ticket, status="error", detail=detail)
@@ -601,7 +648,7 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
                 applog.log.info(f"{log_prefix}: mint retry for VM {vmid}: {exc}")
                 continue
             state = {}
-            poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, vmid, url, state, entry_ttl(current)))
+            poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, vmid, url, state, claim_ttl(current, min_ttl)))
             if state.get("done"):
                 set_ticket(ticket, status="ready", url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
                 return
@@ -615,7 +662,7 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
         set_ticket(ticket, status="error", detail=detail)
 
 
-def claim_from_pool(config, prebind=None):
+def claim_from_pool(config, prebind=None, min_ttl=None):
     code = normalize_code(config.get("pool_code"))
     pool_name = config_pool_name(config)
     if pool_paused(code):
@@ -639,14 +686,14 @@ def claim_from_pool(config, prebind=None):
         def predicate(e):
             return is_available(e) and entry_ref(e) == code
 
-        url, final_entry, transient = mint_or_prune(entry, entry_ttl(entry), predicate, "Claim")
+        url, final_entry, transient = mint_or_prune(entry, claim_ttl(entry, min_ttl), predicate, "Claim")
         if url is None:
             if transient:
                 ticket = start_ticket(stage="connecting", prebind=prebind)
-                threading.Thread(target=run_mint_retry, args=(ticket, final_entry, predicate, "Claim"), daemon=True).start()
+                threading.Thread(target=run_mint_retry, args=(ticket, final_entry, predicate, "Claim", min_ttl), daemon=True).start()
                 return jsonify(status="provisioning", stage="connecting", ticket=ticket, pool=pool_name), 202
             return jsonify(detail="VM is not reachable right now. Please try again."), 502
-        if not finalize_claim(final_entry, url, state):
+        if not finalize_claim(final_entry, url, state, min_ttl):
             return jsonify(detail="That machine was just reclaimed. Please try again."), 503
         if prebind and state.get("uid"):
             attach_prebind(state["uid"], prebind)
@@ -656,13 +703,13 @@ def claim_from_pool(config, prebind=None):
 
     if provision_running_for(code):
         ticket = start_ticket(prebind=prebind)
-        threading.Thread(target=run_claim_wait, args=(ticket, config), daemon=True).start()
+        threading.Thread(target=run_claim_wait, args=(ticket, config, min_ttl), daemon=True).start()
         return jsonify(status="provisioning", ticket=ticket, pool=pool_name), 202
 
     if not config.get("dispenser"):
         return jsonify(detail=f"No VMs available in pool {pool_name!r} right now."), 404
     ticket = start_ticket(prebind=prebind)
-    threading.Thread(target=run_redeem_provision, args=(ticket, config), daemon=True).start()
+    threading.Thread(target=run_redeem_provision, args=(ticket, config, min_ttl), daemon=True).start()
     return jsonify(status="provisioning", ticket=ticket, pool=pool_name), 202
 
 
@@ -682,7 +729,7 @@ def validate():
         return jsonify(valid=False, expired=is_expired(entry))
     if not is_expired(entry):
         try:
-            fresh = provision.mint_session_url(entry, entry_ttl(entry))
+            fresh = provision.mint_session_url(entry, claim_ttl(entry))
         except provision.VMNotFoundError:
             prune_removed("Validate", entry)
             return jsonify(valid=False)
@@ -699,6 +746,9 @@ def validate():
             state["gone"] = True
             return current
         expired["claimed"] = False
+        # Whoever claimed this box said how long the run needed it; the
+        # replacement is serving that same run, so it inherits the TTL.
+        state["min_ttl"] = stored_claim_ttl(expired)
         ref = entry_ref(expired)
         available = [e for e in current if is_available(e) and entry_ref(e) == ref]
         if available:
@@ -719,13 +769,13 @@ def validate():
     def predicate(e):
         return is_available(e) and entry_ref(e) == ref
 
-    fresh, final_entry, transient = mint_or_prune(replacement, entry_ttl(replacement), predicate, "Validate")
+    fresh, final_entry, transient = mint_or_prune(replacement, claim_ttl(replacement, state.get("min_ttl")), predicate, "Validate")
     if fresh is None:
         if transient and final_entry is not None:
             poolstore.update(POOL_FILE, lambda es: unreserve(es, final_entry["vmid"]))
         return jsonify(valid=False, expired=True, detail="Could not prepare a replacement machine. Please try again.")
 
-    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], fresh, state, entry_ttl(final_entry)))
+    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], fresh, state, claim_ttl(final_entry, state.get("min_ttl"))))
     if not state.get("done"):
         return jsonify(valid=False, expired=True)
     return jsonify(valid=False, expired=True, url=fresh, expires_at=state.get("expires_at"), uid=state.get("uid"))
@@ -750,7 +800,7 @@ def reconnect():
     if is_expired(entry):
         return jsonify(valid=False, expired=True), 410
     try:
-        fresh = provision.mint_session_url(entry, entry_ttl(entry))
+        fresh = provision.mint_session_url(entry, claim_ttl(entry))
     except provision.VMNotFoundError:
         prune_removed("Reconnect", entry)
         return jsonify(valid=False, expired=True)
@@ -836,7 +886,7 @@ def find_pool_by_code(code):
     return load_configs().get(code)
 
 
-def run_redeem_provision(ticket, config):
+def run_redeem_provision(ticket, config, min_ttl=None):
     vmid = None
     code = normalize_code(config.get("pool_code"))
     if pool_paused(code):
@@ -854,6 +904,10 @@ def run_redeem_provision(ticket, config):
 
     try:
         config = provision.build_config(config)
+        # The run length the caller asked for governs both halves of a claim
+        # provisioned on the spot: the session it mints and the clock the
+        # reaper will judge the entry by.
+        config["guac_link_ttl_seconds"] = claim_ttl({"pool_code": code}, min_ttl)
         pool_name = config_pool_name(config)
         student_id = provision.allocate_student_ids(config, 1)[0]
         vmid, student_id, url, expires_at = provision.provision_one(config, student_id, log)
@@ -865,6 +919,7 @@ def run_redeem_provision(ticket, config):
             "url": url,
             "claimed": True,
             "expires_at": expires_at,
+            "claim_ttl_seconds": config["guac_link_ttl_seconds"],
             "access_method": config["template_vm_access_method"],
             "pool_code": normalize_code(config.get("pool_code")),
             "template_vm_username": config["template_vm_username"],
@@ -892,7 +947,7 @@ def redeem():
     config = find_pool_by_code(body.get("code"))
     if config is None:
         return jsonify(detail="Unknown code."), 404
-    return claim_from_pool(config)
+    return claim_from_pool(config, None, requested_ttl(body))
 
 
 @app.route("/api/redeem/<ticket>", methods=["GET"])
@@ -962,7 +1017,7 @@ def open_vm(uid):
                        detail="This VM has expired. Go back to the competition page and get a new one.",
                        back_url=prebind.get("back_url", "")), 410
     try:
-        ttl = entry_ttl(entry)
+        ttl = claim_ttl(entry)
         url = provision.mint_session_url(entry, ttl)
     except Exception as exc:
         applog.log.info(f"Open {uid}: mint failed: {exc}")
@@ -1239,6 +1294,14 @@ def admin_update_pool(code):
     if pool_paused(code):
         return jsonify(detail="This pool is paused; resume it before "
                               "reconfiguring it.", paused=True), 423
+    if "min_ttl_seconds" in body:
+        # Raise the pool's link clock to cover a run an operator did not size
+        # it for (an engine reports its duration). A floor, never a cut: a
+        # shorter request leaves a longer configured TTL alone. Cap as above.
+        want = requested_ttl(body)
+        if want is not None:
+            body = {**body, "guac_link_ttl_seconds": claim_ttl(
+                {"pool_code": code}, want)}
 
     overrides = {k: v for k, v in body.items() if k != "pool_code" and k not in provision.GLOBAL_FIELDS and v not in (None, "")}
     try:
@@ -1376,6 +1439,12 @@ def admin_extend():
         for entry in entries:
             if entry["vmid"] == vmid and not entry.get("destroying"):
                 entry["expires_at"] = max(entry.get("expires_at") or 0, time.time()) + hours * 3600
+                # Keep the mint clock with the box: a session minted for an
+                # extended claim must not lapse on the pre-extension TTL. An
+                # unclaimed VM keeps its own claim clock for whoever claims it.
+                if entry.get("claimed"):
+                    entry["claim_ttl_seconds"] = max(stored_claim_ttl(entry),
+                                                     hours * 3600)
                 state["entry"] = entry
         return entries
 
