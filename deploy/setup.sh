@@ -26,6 +26,12 @@ PROXMOX_SOURCE_NODE="${PROXMOX_SOURCE_NODE:-proxmox}"
 PROXMOX_TOKEN_NAME="${PROXMOX_TOKEN_NAME:-}"
 PROXMOX_TOKEN_SECRET="${PROXMOX_TOKEN_SECRET:-}"
 
+# Proxmox API TLS verification. Defaults to false (the lab host presents a
+# self-signed cert); an operator whose Proxmox has a proper CA exports
+# VERIFY_SSL=true (or 1/yes) and write_env honors it instead of overwriting
+# the operator's choice with a hardcoded false.
+VERIFY_SSL="${VERIFY_SSL:-false}"
+
 # Guacamole url is used to mint tokens, the public url is for students
 INTERNAL_GUAC_URL="${INTERNAL_GUAC_URL:-http://127.0.0.1:8080/guacamole}"
 PUBLIC_GUAC_URL="${PUBLIC_GUAC_URL:-http://127.0.0.1:8080/guacamole}"
@@ -122,7 +128,7 @@ write_env() {
     if [[ -n "${PROXMOX_TOKEN_NAME:-}" ]]; then echo "PROXMOX_TOKEN_NAME=\"$PROXMOX_TOKEN_NAME\""; fi
     if [[ -n "${PROXMOX_TOKEN_SECRET:-}" ]]; then echo "PROXMOX_TOKEN_SECRET=\"$PROXMOX_TOKEN_SECRET\""; fi
     echo "PROXMOX_NODE=\"$PROXMOX_SOURCE_NODE\""
-    echo "VERIFY_SSL=false"
+    echo "VERIFY_SSL=\"$VERIFY_SSL\""
     echo
     echo "# guacamole"
     echo "GUACAMOLE_URL=\"$PUBLIC_GUAC_URL\""
