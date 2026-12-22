@@ -1,7 +1,7 @@
 """Run a command inside a guest through qemu-guest-agent.
 
-The portal only needs this for one thing: the huitzilopochtli prebind handoff,
-where ``huitz join`` runs inside the ranked VM when the player opens its link.
+The portal only needs this for one thing: the prebind handoff, where the
+configured join command runs inside the VM when the player opens its link.
 The technique mirrors ``pmx.py``: one ``agent exec`` then poll ``exec-status``.
 Never retry a guest-agent call that already answered -- repeated failed spawns
 wedge qga. Waiting for the agent uses a read-only ping, which spawns nothing

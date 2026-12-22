@@ -1,7 +1,7 @@
 # Workshop VM Distribution
 
 Provisions per-student workshop VMs on Proxmox and hands them out through a web portal, using Guacamole for browser-based access.
-Great for students to follow along with a hands-on box during a workshop, or to give take-home practice vms with another tool like DawgSec's huitzilopochtli.
+Great for students to follow along with a hands-on box during a workshop, or to give take-home practice VMs.
 
 
 ## Requirements
@@ -24,6 +24,8 @@ Edit `.env` with your Proxmox and Guacamole details:
 - `GUACAMOLE_URL`, `GUACAMOLE_INTERNAL_URL`, `GUACAMOLE_KEY`
 - `ADMIN_PASSWORD`, `LOG_FILE`, `PORT`
 - `VMID_START` (optional, default 100): the first VMID a provisioned VM gets; later VMs count up from there
+- `PORTAL_API_SECRET` (optional): shared secret for trusted callers (prebind claims, the rate-limit exemption)
+- `PREBIND_COMMAND` / `PREBIND_COMMAND_WINDOWS` (optional): shell-style command template with `{code}`, run inside the guest after a prebound claim is opened (Windows/RDP pools use the `_WINDOWS` one)
 
 Template VM id/username/password, access method, VM count, and link duration aren't in `.env`; they're entered per pool, either in the admin "New pool" form or interactively when running `provision.py` directly.
 
@@ -48,43 +50,42 @@ You can deploy the whole stack with the deploy script: `sudo bash deploy/setup.s
 ## Student portal
 The main page shows one button per saved pool; picking one claims a free VM from that pool and redirects to its Guacamole session. Claim links (`/claim?code=CODE`) identify a pool by code alone and claim (or provision) immediately on load. When a claim lands on a pool with none free and the pool is a dispenser, a fresh VM is provisioned on the spot while the page shows progress, then redirects. The "Enter code" button is an alternate way to claim: type a pool's code and you get a machine from that pool without picking it by name. Pools with no free VMs that are not dispensers don't show a button. Private pools are hidden from the page entirely and can only be claimed by entering their code. Each browser can hold up to `MAX_VMS` machines at once (default 2, set it in `.env`). The page lists your machines with per-machine Reconnect and Release buttons: Reconnect re-opens one with a fresh session token, Release immediately destroys it and frees the seat, and an expired machine is swapped for a free replacement from the same pool on the next visit. Every portal load silently re-mints a fresh session link for each held machine (new token, current VM IP), so links keep working after the workshop VMs or Guacamole restart; just reopen the portal. Old links opened directly can still idle out, the portal is the way back in.
 
-### How long a claim lives
+### How long a VM lives
 
-A claim runs on `guac_link_ttl_seconds` from its pool's config (2 h by default),
-and the reaper destroys any VM past that clock — **claimed ones included**. A
-box bound to a 3 h run on a pool created with the 2 h default therefore died
-mid-run, with the engine's own clock still showing time left, which is what
-this section is about. A caller that knows the run length (the huitzilopochtli
-engine, when it binds a box to a seat) sends `min_ttl_seconds` on the claim:
-the pool's TTL is a **floor** (never shortened, so existing configs behave
-exactly as before), the request may raise it, and the result is capped at
-`CLAIM_TTL_MAX_SECONDS` (7 days) so a buggy caller cannot park boxes forever.
-The minted Guacamole session gets the same TTL — a link that dies at 2 h
-disconnects a 3 h run just as dead a box does — and the entry records it as
-`claim_ttl_seconds`, so reopens and reconnects of a bound box keep minting
-sessions for the claim's whole life instead of dropping back to the pool
-default. A box swapped in for one that expired mid-claim inherits the original
-claim's TTL. The engine can also extend a clock after the fact
-(`POST /api/admin/extend`, whole hours per VM), and does so from its sweep for
-any bound box whose expiry still lands inside its run. To lift an *existing*
-pool's clock in one call — the repair for a pool created at the 2 h default
-ahead of a longer event — send `min_ttl_seconds` to `PUT /api/admin/pools/<code>`
-as well: it raises `guac_link_ttl_seconds` with the same floor-and-cap rules,
-so nobody has to do hours arithmetic by hand.
+Every VM carries a **lease deadline** (`expires_at`). A claim sets it to the
+pool's lifetime — `guac_link_ttl_seconds`, 2 h by default — and the reaper
+destroys any VM past its deadline, **claimed or not**. The Guacamole session
+minted for a VM lives for the time left on its lease, so reopening a link never
+outlives the VM.
+
+A caller that intends to keep VMs in use renews their lease with
+`POST /api/admin/lease` (Basic admin auth), body
+`{"pool_code": "ABCDE", "seconds": 1800}` and/or `{"uids": ["..."]}`. A
+renewal raises the deadline to `max(current, now + seconds)` and never shortens
+it; `seconds` must be between 60 and 86400. A client that keeps renewing keeps
+its VMs alive indefinitely; a client that stops (or a crashed one) lets them
+expire on the last deadline it set. `pool_code` covers every non-released VM in
+that pool (claimed and idle spares alike); `uids` targets individual VMs. The
+endpoint never calls Proxmox and never mints a session, so it is safe while a
+pool is paused.
+
+The browser portal does not renew: a browser-claimed VM keeps its original
+pool lifetime. `POST /api/admin/extend` (`{"vmid": 301, "hours": 3}`) remains
+the manual way to give one VM more time, and `PUT /api/admin/pools/<code>`
+changes the lifetime future claims on that pool get.
 
 ## Admin portal
 The admin page provides a web UI for provisioning and destroying VMs. You can set the `ADMIN_PASSWORD` in `.env`. Saved pools are listed as rows in a single panel, sorted by most recent use or edit, and organized under tabs (all, workshop, challenge, generic) with per-tab counts. The search bar and filters (all, in use, free, dispenser, private) apply within the active tab, and typing in the search box jumps to the all tab. Each row lines up the pool name, claim code (click to copy), OS, group, in-use/total counts, a claim-link copy button and edit button that appear on hover, a lock that toggles the pool between public and private, a delete button, and a one-click Deploy with a VM count (blue for Windows pools, green for Linux). On touch screens the buttons are always visible and the rows stack.
 
-You create pools with the New pool dialog: a name and group, the template (access method, VM ID, username, password), and the claim behavior (VM count, claim validity in hours, Dispenser and Private switches). A dispenser pool provisions a fresh VM whenever someone claims from it and the pool has none free. A private pool is hidden from the main page and can only be claimed with its code. The same dialog renames, reconfigures, or deletes an existing pool. Every pool is assigned a 5-character claim code automatically; the code is the pool's permanent ID, so claim links keep working and pool names can be changed at any time without touching existing VMs.
+You create pools with the New pool dialog: a name and group, the template (access method, VM ID, username, password), and the claim behavior (VM count, VM lifetime in hours, Dispenser and Private switches). A dispenser pool provisions a fresh VM whenever someone claims from it and the pool has none free. A private pool is hidden from the main page and can only be claimed with its code. The same dialog renames, reconfigures, or deletes an existing pool. Every pool is assigned a 5-character claim code automatically; the code is the pool's permanent ID, so claim links keep working and pool names can be changed at any time without touching existing VMs.
 
 Below the pools is the live VM table (grouped by pool) with destroy actions for selected or all VMs, extend for selected VMs, plus a job log while provisioning or destroying runs. A View server logs button at the bottom of the page opens the last 1000 lines of `server.log` in a modal with a search box that filters lines as you type.
 
 ## Pause / resume a pool (competition break)
 
-The huitzilopochtli engine can freeze a whole competition and cut VM access for
-a between-period break, then give the same VMs and scores back. The portal owns
-the cut because it holds the Proxmox credentials and the VM/claim state; the
-engine owns scoring and calls these endpoints.
+A manager can freeze a pool and cut VM access for a between-period break, then
+give the same VMs back. The portal owns the cut because it holds the Proxmox
+credentials and the VM/claim state; the manager calls these endpoints.
 
 - `POST /api/admin/pools/<code>/pause` body
   `{"mode": "suspend"|"stop", "todisk": true, "paused_at": <epoch>}` — marks the
@@ -101,16 +102,14 @@ engine owns scoring and calls these endpoints.
   return `423`; admin `redeploy`/pool edits are refused; admin destroy/delete
   still work for teardown.
 - Both endpoints are idempotent and need the same `ADMIN_PASSWORD` Basic auth
-  the engine already uses. The pause job suspends in place; it never deletes or
-  re-clones anything.
+  used elsewhere under `/api/admin/*`. The pause job suspends in place; it
+  never deletes or re-clones anything.
 - Existing Guacamole sessions are cut from the guest side by the suspend; new
   sessions are refused by the gates. An explicit Guacamole admin-token close is
   optional and not required.
 
-The engine's `Pause competition` / `Resume competition` actions call these
-endpoints automatically, keep their own scoring freeze active until the cut is
-complete, and retry a failed portal call. See `RANKED_COMPETITION.md` (huitz)
-for the full contract.
+Automation can call these endpoints to keep its own freeze active until the
+cut is complete and retry a failed portal call.
 
 ## Notes
 Prefer a least-privilege Proxmox API token over `root@pam`: a dedicated user with `PVEVMAdmin` on the workshop VMs and template plus `Datastore.AllocateSpace` on the clone storage (and `SDN.Use` on the bridge on PVE 8+) is the usual starting point; confirm with a test deploy.
