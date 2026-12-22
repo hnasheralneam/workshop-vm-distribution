@@ -121,7 +121,7 @@ module_app_venv() {
 # 04 · .env: proxmox + guacamole defaults the code reads via load_dotenv().
 # ---------------------------------------------------------------------------
 write_env() {
-  local path="$1"
+  local path="$1" name value
   {
     echo "PROXMOX_URL=\"$PROXMOX_URL\""
     echo "PROXMOX_USER=\"$PROXMOX_USER\""
@@ -138,6 +138,13 @@ write_env() {
     echo "PORT=$PORT"
     echo "LOG_FILE=\"server.log\""
     if [[ -n "$ADMIN_PASSWORD" ]]; then echo "ADMIN_PASSWORD=\"$ADMIN_PASSWORD\""; fi
+    # Optional settings, written only when exported. Single-quoted because
+    # double quotes would turn the \a in a Windows path into a control character.
+    for name in WORKSHOP_POOL PUBLIC_URL PORTAL_API_SECRET PREBIND_COMMAND PREBIND_COMMAND_WINDOWS; do
+      value="${!name:-}"
+      [[ -n "$value" ]] || continue
+      printf '%s\n' "$value" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g" -e "s/^/$name='/" -e "s/\$/'/"
+    done
   } > "$path"
   chmod 600 "$path"
 }

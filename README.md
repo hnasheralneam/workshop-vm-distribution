@@ -24,6 +24,8 @@ Edit `.env` with your Proxmox and Guacamole details:
 - `GUACAMOLE_URL`, `GUACAMOLE_INTERNAL_URL`, `GUACAMOLE_KEY`
 - `ADMIN_PASSWORD`, `LOG_FILE`, `PORT`
 - `VMID_START` (optional, default 100): the first VMID a provisioned VM gets; later VMs count up from there
+- `WORKSHOP_POOL` (optional): Proxmox resource pool to place new VMs in, for API tokens whose permissions are scoped to a pool
+- `PUBLIC_URL` (optional): address players use for this portal, when a trusted caller reaches it by a different host name
 - `PORTAL_API_SECRET` (optional): shared secret for trusted callers (prebind claims, the rate-limit exemption)
 - `PREBIND_COMMAND` / `PREBIND_COMMAND_WINDOWS` (optional): shell-style command template with `{code}`, run inside the guest after a prebound claim is opened (Windows/RDP pools use the `_WINDOWS` one)
 
@@ -74,6 +76,14 @@ pool lifetime. `POST /api/admin/extend` (`{"vmid": 301, "hours": 3}`) remains
 the manual way to give one VM more time, and `PUT /api/admin/pools/<code>`
 changes the lifetime future claims on that pool get.
 
+## Prebound claims
+
+A trusted caller (a scoring engine, for example) can claim a VM that joins itself to a competition. It sends the header `X-Portal-Secret` (the value of `PORTAL_API_SECRET`) and adds `"prebind": {"code": "<one-time join code>", "back_url": "<http(s) page>"}` to `POST /api/claim`. The response includes `open_url` (`/r/<uid>`) next to the raw Guacamole `url`; a claim answered with a ticket returns it from `GET /api/redeem/<ticket>`, which the caller must poll, since that is also when the code is attached to the VM.
+
+Opening the link mints a fresh session and first runs `PREBIND_COMMAND` (`PREBIND_COMMAND_WINDOWS` for RDP pools) in the guest through qemu-guest-agent. Backslashes in the Windows command are literal. If the join fails, the page says why and links to the VM anyway and back to `back_url`. `POST /api/prebind` with `{"uid", "code", "back_url"}` replaces a code that is about to expire. An expired or released VM returns 410 with the link back; once it has been destroyed, 404 without one.
+
+`/r/<uid>` is a capability URL: anyone holding it can open the VM. The Proxmox token needs `VM.GuestAgent.Unrestricted` to run the command, in addition to the `VM.GuestAgent.Audit` used for IP discovery.
+
 ## Admin portal
 The admin page provides a web UI for provisioning and destroying VMs. You can set the `ADMIN_PASSWORD` in `.env`. Saved pools are listed as rows in a single panel, sorted by most recent use or edit, and organized under tabs (all, workshop, challenge, generic) with per-tab counts. The search bar and filters (all, in use, free, dispenser, private) apply within the active tab, and typing in the search box jumps to the all tab. Each row lines up the pool name, claim code (click to copy), OS, group, in-use/total counts, a claim-link copy button and edit button that appear on hover, a lock that toggles the pool between public and private, a delete button, and a one-click Deploy with a VM count (blue for Windows pools, green for Linux). On touch screens the buttons are always visible and the rows stack.
 
@@ -110,6 +120,9 @@ credentials and the VM/claim state; the manager calls these endpoints.
 
 Automation can call these endpoints to keep its own freeze active until the
 cut is complete and retry a failed portal call.
+
+## Tests
+`pip install pytest`, then `python -m pytest`. They run offline and never contact Proxmox or Guacamole.
 
 ## Notes
 Prefer a least-privilege Proxmox API token over `root@pam`: a dedicated user with `PVEVMAdmin` on the workshop VMs and template plus `Datastore.AllocateSpace` on the clone storage (and `SDN.Use` on the bridge on PVE 8+) is the usual starting point; confirm with a test deploy.

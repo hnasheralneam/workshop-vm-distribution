@@ -73,6 +73,20 @@ class WriteEnvVerifySslTests(unittest.TestCase):
                 env_text = self._run_write_env({"VERIFY_SSL": value})
                 self.assertIn(f'VERIFY_SSL="{value}"', env_text)
 
+    def test_optional_settings_survive_the_round_trip(self):
+        from io import StringIO
+        from dotenv import dotenv_values
+        settings = {
+            "PREBIND_COMMAND": "/opt/join --name 'a b' --code {code}",
+            "PREBIND_COMMAND_WINDOWS": r"python C:\ProgramData\agent.pyz --code {code}",
+            "PORTAL_API_SECRET": "s$cret&/x",
+            "WORKSHOP_POOL": "workshop",
+        }
+        values = dotenv_values(stream=StringIO(self._run_write_env(settings)))
+        for name, value in settings.items():
+            self.assertEqual(values[name], value)
+        self.assertNotIn("PUBLIC_URL", values)
+
 
 if __name__ == "__main__":
     unittest.main()
