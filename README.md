@@ -76,6 +76,17 @@ pool lifetime. `POST /api/admin/extend` (`{"vmid": 301, "hours": 3}`) remains
 the manual way to give one VM more time, and `PUT /api/admin/pools/<code>`
 changes the lifetime future claims on that pool get.
 
+### Rate limits
+Each action is limited per browser, with a looser cap per network so that a class behind one address is not blocked by its own size:
+
+| Per minute | Browser | Network |
+|---|---|---|
+| Claim, enter a code, reconnect, release (each) | 15 | 60 |
+| Refresh held machines on page load | 40 | 120 |
+| Poll a VM being provisioned | 60 | 600 |
+
+Browsers are told apart by a hash of their address, User-Agent and a random `visitor` cookie that lasts a day; it is used for nothing else and kept only in memory. Callers sending a valid `X-Portal-Secret` skip the limits on claims, polling and releases. The portal does not read `X-Forwarded-For`, so behind a proxy all visitors share one network cap.
+
 ## Prebound claims
 
 A trusted caller (a scoring engine, for example) can claim a VM that joins itself to a competition. It sends the header `X-Portal-Secret` (the value of `PORTAL_API_SECRET`) and adds `"prebind": {"code": "<one-time join code>", "back_url": "<http(s) page>"}` to `POST /api/claim`. The response includes `open_url` (`/r/<uid>`) next to the raw Guacamole `url`; a claim answered with a ticket returns it from `GET /api/redeem/<ticket>`, which the caller must poll, since that is also when the code is attached to the VM.

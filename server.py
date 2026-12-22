@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import json
 import os
@@ -46,6 +47,31 @@ JOIN_CODE_RE = re.compile(r"^[A-Z0-9]{4,64}$")
 app = Flask(__name__, static_folder=None)
 limiter = Limiter(app=app, key_func=get_remote_address, default_limits=[])
 ADMIN_LIMIT = "60/minute"
+VISITOR_COOKIE = "visitor"
+
+
+def browser_key():
+    """Tell browsers on one network apart, for rate limiting only.
+
+    The User-Agent alone is identical across a lab of managed laptops, so a
+    random cookie set by the portal page separates those. Only a short hash is
+    kept, in memory. A client can fake both, hence the per-network cap."""
+    parts = (request.headers.get("User-Agent", ""),
+             request.cookies.get(VISITOR_COOKIE, ""))
+    digest = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
+    return f"{get_remote_address()}:{digest}"
+
+
+def visitor_limit(per_browser, per_network, **options):
+    """Limit each browser, with a looser cap on everyone sharing its address.
+
+    The browser limit is checked first, so requests it blocks do not use up
+    the allowance of the rest of the network."""
+    def decorate(view):
+        # Flask-Limiter checks limits in the order they are applied.
+        view = limiter.limit(per_browser, key_func=browser_key, **options)(view)
+        return limiter.limit(per_network, **options)(view)
+    return decorate
 
 ticket_lock = threading.Lock()
 job_lock = threading.Lock()
@@ -468,19 +494,27 @@ def reap_expired_vms():
             applog.log.info(f"Sweep: failed, will retry next cycle: {exc}")
 
 
+def portal_page():
+    response = send_from_directory(BASE_DIR / "static", "index.html")
+    if not request.cookies.get(VISITOR_COOKIE):
+        response.set_cookie(VISITOR_COOKIE, secrets.token_hex(8), max_age=86400,
+                            httponly=True, samesite="Lax", secure=request.is_secure)
+    return response
+
+
 @app.route("/")
 def index():
-    return send_from_directory(BASE_DIR / "static", "index.html")
+    return portal_page()
 
 
 @app.route("/claim")
 def claim_page():
-    return send_from_directory(BASE_DIR / "static", "index.html")
+    return portal_page()
 
 
 @app.route("/claim/<path:label>")
 def claim_link(label):
-    return send_from_directory(BASE_DIR / "static", "index.html")
+    return portal_page()
 
 
 @app.route("/style.css")
@@ -514,7 +548,7 @@ def types():
 
 
 @app.route("/api/claim", methods=["POST"])
-@limiter.limit("10/minute", exempt_when=engine_request)
+@visitor_limit("15/minute", "60/minute", exempt_when=engine_request)
 def claim():
     body = json_body()
     prebind = parse_prebind(body)
@@ -728,7 +762,7 @@ def claim_from_pool(config, prebind=None):
 
 
 @app.route("/api/validate", methods=["POST"])
-@limiter.limit("30/minute")
+@visitor_limit("40/minute", "120/minute")
 def validate():
     body = json_body()
     uid = body.get("uid")
@@ -795,7 +829,7 @@ def validate():
 
 
 @app.route("/api/reconnect", methods=["POST"])
-@limiter.limit("10/minute")
+@visitor_limit("15/minute", "60/minute")
 def reconnect():
     """Stored ?token= URLs idle out (~60min), so re-mint a fresh session with the VM's current IP."""
     body = json_body()
@@ -838,7 +872,7 @@ def reconnect():
 
 
 @app.route("/api/release", methods=["POST"])
-@limiter.limit("10/minute")
+@visitor_limit("15/minute", "60/minute", exempt_when=engine_request)
 def release():
     body = json_body()
     uid = body.get("uid")
@@ -949,7 +983,7 @@ def run_redeem_provision(ticket, config):
 
 
 @app.route("/api/redeem", methods=["POST"])
-@limiter.limit("10/minute")
+@visitor_limit("15/minute", "60/minute")
 def redeem():
     body = json_body()
     config = find_pool_by_code(body.get("code"))
@@ -959,7 +993,7 @@ def redeem():
 
 
 @app.route("/api/redeem/<ticket>", methods=["GET"])
-@limiter.limit("60/minute", exempt_when=engine_request)
+@visitor_limit("60/minute", "600/minute", exempt_when=engine_request)
 def redeem_status(ticket):
     pending_attach = None
     with ticket_lock:
