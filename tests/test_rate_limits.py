@@ -1,4 +1,4 @@
-"""Limits are per browser, with a looser cap per network."""
+"""Limits are per person: a shared address is never a shared allowance."""
 import json
 
 import pytest
@@ -44,18 +44,23 @@ def test_user_agent_separates_browsers_without_cookies(portal):
     assert _claims(client, 1, headers={"User-Agent": "B"}) == [404]
 
 
-def test_one_blocked_browser_does_not_use_up_the_network_cap(portal):
+def test_a_network_has_no_cap_of_its_own(portal):
     assert _claims(_browser(), 200)[-1] == 429
-    assert _claims(_browser(), 1) == [404]
+    assert {_claims(_browser(), 1)[0] for _ in range(150)} == {404}
 
 
-def test_a_class_of_thirty_can_claim_at_once(portal):
-    assert {_claims(_browser(), 1)[0] for _ in range(30)} == {404}
+def test_admin_limit_is_per_person_too(portal):
+    first, second = _browser(), _browser()
+    codes = [first.get("/api/admin/pools").status_code for _ in range(61)]
+    assert codes[-1] == 429 and codes[-2] != 429
+    assert second.get("/api/admin/pools").status_code != 429
 
 
-def test_new_identities_cannot_escape_the_network_cap(portal):
-    codes = [_claims(_browser(), 1)[0] for _ in range(61)]
-    assert codes == [404] * 60 + [429]
+def test_join_page_identifies_its_visitor(portal):
+    first, second = _browser("/r/u1"), _browser("/r/u1")
+    codes = [first.post("/api/open/u1").status_code for _ in range(31)]
+    assert codes == [404] * 30 + [429]
+    assert second.post("/api/open/u1").status_code == 404
 
 
 def test_cookie_is_kept_once_set(portal):

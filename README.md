@@ -77,15 +77,9 @@ the manual way to give one VM more time, and `PUT /api/admin/pools/<code>`
 changes the lifetime future claims on that pool get.
 
 ### Rate limits
-Each action is limited per browser, with a looser cap per network so that a class behind one address is not blocked by its own size:
+Limits are per person, never per network, so a class behind one address is not blocked by its own size. Per minute: 15 each for claiming, entering a code, reconnecting and releasing; 30 for opening a prebound link; 40 for refreshing held machines on page load; 60 for polling a VM being provisioned; 60 per admin action.
 
-| Per minute | Browser | Network |
-|---|---|---|
-| Claim, enter a code, reconnect, release (each) | 15 | 60 |
-| Refresh held machines on page load | 40 | 120 |
-| Poll a VM being provisioned | 60 | 600 |
-
-Browsers are told apart by a hash of their address, User-Agent and a random `visitor` cookie that lasts a day; it is used for nothing else and kept only in memory. Callers sending a valid `X-Portal-Secret` skip the limits on claims, polling and releases. The portal does not read `X-Forwarded-For`, so behind a proxy all visitors share one network cap.
+A person is a hash of their address, User-Agent and a random `visitor` cookie that lasts a day; it is used for nothing else and kept only in memory. Callers sending a valid `X-Portal-Secret` skip the limits on claims, polling, join-code changes and releases. Because a client can fake a new identity, these limits do not stop password guessing: use a long random `ADMIN_PASSWORD`.
 
 ## Prebound claims
 

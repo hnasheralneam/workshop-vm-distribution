@@ -223,15 +223,6 @@ class PrebindTests(unittest.TestCase):
         self.assertEqual(response.status_code, 410)
         self.assertEqual(response.get_json()["back_url"], "http://engine/back")
 
-    def test_a_classroom_can_open_links_from_one_address(self):
-        entries = [{**_entry(), "vmid": 600 + i, "uid": f"u{i}", "claimed": True}
-                   for i in range(40)]
-        self.pool.write_text(json.dumps(entries))
-        codes = {self._open({}, f"u{i}").status_code for i in range(40)}
-        self.assertEqual(codes, {200})
-        codes = [self._open({}, "u0").status_code for _ in range(30)]
-        self.assertEqual(codes[-1], 429)
-
     def test_back_url_must_be_a_web_address(self):
         for bad in ("javascript:alert(1)", "data:text/html,x", None):
             self.assertEqual(server.clean_back_url(bad), "")

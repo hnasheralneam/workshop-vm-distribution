@@ -45,33 +45,24 @@ PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
 JOIN_CODE_RE = re.compile(r"^[A-Z0-9]{4,64}$")
 
 app = Flask(__name__, static_folder=None)
-limiter = Limiter(app=app, key_func=get_remote_address, default_limits=[])
-ADMIN_LIMIT = "60/minute"
 VISITOR_COOKIE = "visitor"
 
 
 def browser_key():
-    """Tell browsers on one network apart, for rate limiting only.
+    """Who a request counts against: one browser, not its whole network.
 
     The User-Agent alone is identical across a lab of managed laptops, so a
     random cookie set by the portal page separates those. Only a short hash is
-    kept, in memory. A client can fake both, hence the per-network cap."""
+    kept, in memory. A client can fake both, so this shares capacity fairly
+    but does not stop a determined attacker."""
     parts = (request.headers.get("User-Agent", ""),
              request.cookies.get(VISITOR_COOKIE, ""))
     digest = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
     return f"{get_remote_address()}:{digest}"
 
 
-def visitor_limit(per_browser, per_network, **options):
-    """Limit each browser, with a looser cap on everyone sharing its address.
-
-    The browser limit is checked first, so requests it blocks do not use up
-    the allowance of the rest of the network."""
-    def decorate(view):
-        # Flask-Limiter checks limits in the order they are applied.
-        view = limiter.limit(per_browser, key_func=browser_key, **options)(view)
-        return limiter.limit(per_network, **options)(view)
-    return decorate
+limiter = Limiter(app=app, key_func=browser_key, default_limits=[])
+ADMIN_LIMIT = "60/minute"
 
 ticket_lock = threading.Lock()
 job_lock = threading.Lock()
@@ -213,8 +204,8 @@ def clean_back_url(value):
 def engine_request():
     """Rate-limit exemption for trusted backend callers (shared-secret).
 
-    A class joining at once makes one backend claim and poll from a single IP;
-    the per-IP limits are for browsers, not for one trusted backend."""
+    A class joining at once makes one backend claim and poll for everyone; the
+    limits are for individual browsers, not for one trusted backend."""
     return prebind_authorized()
 
 
@@ -494,12 +485,15 @@ def reap_expired_vms():
             applog.log.info(f"Sweep: failed, will retry next cycle: {exc}")
 
 
-def portal_page():
-    response = send_from_directory(BASE_DIR / "static", "index.html")
+def remember_visitor(response):
     if not request.cookies.get(VISITOR_COOKIE):
         response.set_cookie(VISITOR_COOKIE, secrets.token_hex(8), max_age=86400,
                             httponly=True, samesite="Lax", secure=request.is_secure)
     return response
+
+
+def portal_page():
+    return remember_visitor(send_from_directory(BASE_DIR / "static", "index.html"))
 
 
 @app.route("/")
@@ -548,7 +542,7 @@ def types():
 
 
 @app.route("/api/claim", methods=["POST"])
-@visitor_limit("15/minute", "60/minute", exempt_when=engine_request)
+@limiter.limit("15/minute", exempt_when=engine_request)
 def claim():
     body = json_body()
     prebind = parse_prebind(body)
@@ -762,7 +756,7 @@ def claim_from_pool(config, prebind=None):
 
 
 @app.route("/api/validate", methods=["POST"])
-@visitor_limit("40/minute", "120/minute")
+@limiter.limit("40/minute")
 def validate():
     body = json_body()
     uid = body.get("uid")
@@ -829,7 +823,7 @@ def validate():
 
 
 @app.route("/api/reconnect", methods=["POST"])
-@visitor_limit("15/minute", "60/minute")
+@limiter.limit("15/minute")
 def reconnect():
     """Stored ?token= URLs idle out (~60min), so re-mint a fresh session with the VM's current IP."""
     body = json_body()
@@ -872,7 +866,7 @@ def reconnect():
 
 
 @app.route("/api/release", methods=["POST"])
-@visitor_limit("15/minute", "60/minute", exempt_when=engine_request)
+@limiter.limit("15/minute", exempt_when=engine_request)
 def release():
     body = json_body()
     uid = body.get("uid")
@@ -983,7 +977,7 @@ def run_redeem_provision(ticket, config):
 
 
 @app.route("/api/redeem", methods=["POST"])
-@visitor_limit("15/minute", "60/minute")
+@limiter.limit("15/minute")
 def redeem():
     body = json_body()
     config = find_pool_by_code(body.get("code"))
@@ -993,7 +987,7 @@ def redeem():
 
 
 @app.route("/api/redeem/<ticket>", methods=["GET"])
-@visitor_limit("60/minute", "600/minute", exempt_when=engine_request)
+@limiter.limit("60/minute", exempt_when=engine_request)
 def redeem_status(ticket):
     pending_attach = None
     with ticket_lock:
@@ -1043,11 +1037,8 @@ def prebind_update():
     return jsonify(ok=True)
 
 
-# Per machine, not per IP: a whole classroom opens its links from one address.
-# The looser per-IP limit only stops someone cycling through made-up uids.
 @app.route("/api/open/<uid>", methods=["POST"])
-@limiter.limit("600/minute")
-@limiter.limit("30/minute", key_func=lambda: f"open:{request.view_args['uid']}")
+@limiter.limit("30/minute")
 def open_vm(uid):
     """Mint a fresh session for a claimed VM and join it if not yet joined."""
     entry = next((e for e in poolstore.load(POOL_FILE) if e.get("uid") == uid), None)
@@ -1157,8 +1148,8 @@ a.btn:hover{background:var(--accent);color:#1f1a14}
 def open_page(uid):
     """Stable per-VM link: always mints a fresh session, then redirects."""
     page = OPEN_PAGE.replace("(__UID__)", json.dumps(uid))
-    return Response(page, mimetype="text/html",
-                    headers={"Cache-Control": "no-store"})
+    return remember_visitor(Response(page, mimetype="text/html",
+                                     headers={"Cache-Control": "no-store"}))
 
 
 def admin_required(f):
