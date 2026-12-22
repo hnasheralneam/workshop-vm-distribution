@@ -47,6 +47,23 @@ def wait_ready(proxmox, node_name, vmid, timeout_s=120, poll_s=4):
             time.sleep(poll_s)
 
 
+def _spawn(proxmox, node_name, vmid, argv):
+    """Start ``argv`` once, retrying only when it provably never started.
+
+    A read timeout or dropped connection leaves that unknown: the command may
+    be running with its reply lost, and a second one-time join would fail."""
+    for attempt in (1, 2):
+        try:
+            return proxmox.nodes(node_name).qemu(vmid).agent("exec").post(
+                command=list(argv))
+        except Exception as exc:
+            never_started = (isinstance(exc, requests.exceptions.ConnectTimeout)
+                             or "agent is not running" in str(exc).lower())
+            if attempt == 2 or not never_started:
+                raise GuestError(f"guest agent exec failed: {exc}") from exc
+            wait_ready(proxmox, node_name, vmid, timeout_s=30)
+
+
 def run(proxmox, node_name, vmid, argv, timeout_s=90, poll_s=2):
     """Execute ``argv`` as root in the guest and return the exec-status dict.
 
@@ -56,22 +73,7 @@ def run(proxmox, node_name, vmid, argv, timeout_s=90, poll_s=2):
     own exit code is in the returned ``exitcode``, so 0/1 is the caller's
     business)."""
     wait_ready(proxmox, node_name, vmid)
-    result = None
-    # One guarded respawn: an exec that raised never spawned anything, and the
-    # re-check ping confirms the agent is still healthy before trying again.
-    for attempt in (1, 2):
-        try:
-            result = _retry_transport(
-                lambda: proxmox.nodes(node_name).qemu(vmid).agent("exec").post(
-                    command=list(argv)))
-            break
-        except Exception as exc:
-            if attempt == 2:
-                raise GuestError(f"guest agent exec failed: {exc}") from exc
-            try:
-                wait_ready(proxmox, node_name, vmid, timeout_s=30)
-            except GuestError:
-                raise GuestError(f"guest agent exec failed: {exc}") from None
+    result = _spawn(proxmox, node_name, vmid, argv)
     pid = result.get("pid") if isinstance(result, dict) else None
     if not pid:
         raise GuestError("guest agent returned no pid")

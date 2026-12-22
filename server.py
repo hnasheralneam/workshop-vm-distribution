@@ -75,7 +75,9 @@ def is_expired(entry, grace=0):
 
 
 def is_available(entry):
-    return not entry["claimed"] and not entry.get("reserved") and not entry.get("destroying") and not is_expired(entry, CLAIM_GRACE_SECONDS)
+    # A retired VM was already used by someone and only waits for the reaper;
+    # extending its deadline must never put it back in circulation.
+    return not entry["claimed"] and not entry.get("retired") and not entry.get("reserved") and not entry.get("destroying") and not is_expired(entry, CLAIM_GRACE_SECONDS)
 
 
 def entry_ref(entry):
@@ -170,6 +172,18 @@ def prebind_authorized():
         supplied.encode(), PREBIND_SECRET.encode())
 
 
+def prebind_refused():
+    detail = ("Prebind is disabled: PORTAL_API_SECRET is not set on the portal."
+              if not PREBIND_SECRET else "Missing or wrong X-Portal-Secret.")
+    return jsonify(detail=detail), 403
+
+
+def clean_back_url(value):
+    """The caller's return link, or "" unless it is a plain web address."""
+    url = str(value or "").strip()[:500]
+    return url if re.match(r"https?://", url, re.IGNORECASE) else ""
+
+
 def engine_request():
     """Rate-limit exemption for trusted backend callers (shared-secret).
 
@@ -187,7 +201,7 @@ def parse_prebind(body):
     if not JOIN_CODE_RE.match(code):
         return None
     return {"code": code,
-            "back_url": str(raw.get("back_url") or "")[:500],
+            "back_url": clean_back_url(raw.get("back_url")),
             "done": False, "error": None, "attempt_at": 0.0}
 
 
@@ -244,13 +258,18 @@ def prebind_argv(entry, code):
     """The join command for this machine's OS, from PREBIND_COMMAND(_WINDOWS).
 
     The template may contain ``{code}``; it is split shell-style, so quote any
-    path containing spaces."""
-    template = (PREBIND_COMMAND_WINDOWS
-                if (entry.get("access_method") or "").lower() == "rdp"
-                else PREBIND_COMMAND)
+    path containing spaces. Backslashes are literal in the Windows template,
+    where they are path separators rather than escapes."""
+    windows = (entry.get("access_method") or "").lower() == "rdp"
+    template = PREBIND_COMMAND_WINDOWS if windows else PREBIND_COMMAND
     if not template:
         return None
-    return shlex.split(template.replace("{code}", code))
+    lexer = shlex.shlex(template.replace("{code}", code), posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    if windows:
+        lexer.escape = ""
+    return list(lexer)
 
 
 def run_prebind_join(entry, prebind):
@@ -258,9 +277,13 @@ def run_prebind_join(entry, prebind):
     now = time.time()
     if now - float(prebind.get("attempt_at") or 0) < 15 and prebind.get("error"):
         return False, prebind["error"]  # don't hammer a VM that just failed
-    argv = prebind_argv(entry, prebind["code"])
-    if not argv:
+    try:
+        argv = prebind_argv(entry, prebind["code"])
         detail = "no prebind command is configured on the portal"
+    except ValueError as exc:
+        argv = None
+        detail = f"the portal's prebind command is malformed: {exc}"
+    if not argv:
         update_prebind(entry["uid"], error=detail)
         applog.log.info(f"Prebind {entry['uid']}: {detail}")
         return False, detail
@@ -271,16 +294,20 @@ def run_prebind_join(entry, prebind):
         status = guest.run(proxmox, config["proxmox_node"], entry["vmid"],
                            argv, timeout_s=90)
     except Exception as exc:
-        detail = f"could not reach the VM's guest agent: {exc}"
+        detail = f"automatic join failed: {exc}"
         update_prebind(entry["uid"], error=detail)
         applog.log.info(f"Prebind {entry['uid']}: {detail}")
         return False, detail
     out = ((status.get("out-data") or "") + (status.get("err-data") or "")).strip()
-    if int(status.get("exitcode") or 0) == 0:
+    # A process killed by a signal reports "signal" and no exitcode at all.
+    if status.get("exitcode") == 0:
         update_prebind(entry["uid"], done=True, error=None)
         applog.log.info(f"Prebind {entry['uid']}: joined")
         return True, None
-    detail = out[-400:] or f"prebind command exited {status.get('exitcode')}"
+    detail = out[-400:] or (
+        f"prebind command was killed (signal {status.get('signal')})"
+        if status.get("exitcode") is None
+        else f"prebind command exited {status['exitcode']}")
     update_prebind(entry["uid"], error=detail)
     applog.log.info(f"Prebind {entry['uid']} failed: {detail}")
     return False, detail
@@ -494,7 +521,7 @@ def claim():
     if body.get("prebind") and prebind is None:
         return jsonify(detail="Invalid prebind payload."), 400
     if prebind and not prebind_authorized():
-        return jsonify(detail="Prebind is disabled: PORTAL_API_SECRET is not set on the portal."), 403
+        return prebind_refused()
     if body.get("code"):
         config = find_pool_by_code(body.get("code"))
         if config is None:
@@ -733,6 +760,7 @@ def validate():
             state["gone"] = True
             return current
         expired["claimed"] = False
+        expired["retired"] = True
         ref = entry_ref(expired)
         available = [e for e in current if is_available(e) and entry_ref(e) == ref]
         if available:
@@ -956,11 +984,11 @@ def redeem_status(ticket):
 
 
 @app.route("/api/prebind", methods=["POST"])
-@limiter.limit("30/minute")
+@limiter.limit("30/minute", exempt_when=engine_request)
 def prebind_update():
     """Rotate the join code the portal holds for an already-claimed VM."""
     if not prebind_authorized():
-        return jsonify(detail="Prebind is disabled: PORTAL_API_SECRET is not set on the portal."), 403
+        return prebind_refused()
     body = json_body()
     uid = str(body.get("uid") or "")
     code = str(body.get("code") or "").strip().upper()
@@ -975,21 +1003,26 @@ def prebind_update():
     if (entry.get("prebind") or {}).get("done"):
         return jsonify(ok=True, ignored="already joined")
     attach_prebind(uid, {"code": code,
-                         "back_url": str(body.get("back_url") or "")[:500],
+                         "back_url": clean_back_url(body.get("back_url")),
                          "done": False, "error": None, "attempt_at": 0.0})
     applog.log.info(f"Prebind {uid}: code rotated")
     return jsonify(ok=True)
 
 
+# Per machine, not per IP: a whole classroom opens its links from one address.
+# The looser per-IP limit only stops someone cycling through made-up uids.
 @app.route("/api/open/<uid>", methods=["POST"])
-@limiter.limit("30/minute")
+@limiter.limit("600/minute")
+@limiter.limit("30/minute", key_func=lambda: f"open:{request.view_args['uid']}")
 def open_vm(uid):
     """Mint a fresh session for a claimed VM and join it if not yet joined."""
-    entry = next((e for e in poolstore.load(POOL_FILE)
-                  if e.get("uid") == uid and not e.get("released")), None)
+    entry = next((e for e in poolstore.load(POOL_FILE) if e.get("uid") == uid), None)
     if entry is None:
         return jsonify(valid=False, detail="This VM is no longer available."), 404
     prebind = entry.get("prebind") if isinstance(entry.get("prebind"), dict) else {}
+    if entry.get("released"):
+        return jsonify(valid=False, detail="This VM was released.",
+                       back_url=prebind.get("back_url", "")), 410
     if pool_paused(entry_ref(entry)):
         return paused_response(prebind.get("back_url", ""))
     if not entry.get("claimed") or is_expired(entry):
@@ -1408,7 +1441,7 @@ def admin_extend():
 
     def extend(entries):
         for entry in entries:
-            if entry["vmid"] == vmid and not entry.get("destroying"):
+            if entry["vmid"] == vmid and not entry.get("destroying") and not entry.get("retired"):
                 entry["expires_at"] = max(entry.get("expires_at") or 0, time.time()) + hours * 3600
                 state["entry"] = entry
         return entries
@@ -1447,7 +1480,7 @@ def admin_lease():
 
     def apply(entries):
         for entry in entries:
-            if entry.get("destroying") or entry.get("released"):
+            if entry.get("destroying") or entry.get("released") or entry.get("retired"):
                 continue
             if pool_code and entry_ref(entry) != pool_code:
                 continue
