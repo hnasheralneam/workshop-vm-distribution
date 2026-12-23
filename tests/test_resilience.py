@@ -1,5 +1,7 @@
 """Slow VMs, restarts and busy jobs must not take the portal down with them."""
 import json
+import shlex
+import subprocess
 import threading
 import time
 
@@ -8,6 +10,7 @@ import pytest
 import destroy
 import provision
 import server
+from test_setup_env import SETUP_SH, _extract_function
 
 
 def _entry(vmid, **fields):
@@ -244,3 +247,19 @@ def test_admin_destroy_and_reaper_never_take_the_same_vm(portal, monkeypatch):
     destroy.run_teardown(config, mode="specific", vmids=[1], log=lambda m: None)
     assert sorted(destroyed) == [1, 2]
     assert json.loads(pool.read_text()) == []
+
+
+# --- installer rerun ------------------------------------------------------
+
+def test_setup_rerun_accepts_a_checkout_owned_by_the_service_user(tmp_path):
+    """setup.sh runs as root on a checkout it gave to another user."""
+    script = f"""set -euo pipefail
+APP_DIR={shlex.quote(str(tmp_path))} REPO_CLONE_URL=https://example.invalid/r.git
+git init -q "$APP_DIR/workshop-vm-distribution"
+git -C "$APP_DIR/workshop-vm-distribution" remote add origin "$REPO_CLONE_URL"
+export GIT_TEST_ASSUME_DIFFERENT_OWNER=1
+{_extract_function(SETUP_SH.read_text(encoding="utf-8"), "module_app_clone")}
+module_app_clone
+"""
+    done = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr

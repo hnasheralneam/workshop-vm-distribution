@@ -162,7 +162,9 @@ module_app_clone() {
   if [[ -d "$checkout/.git" ]]; then
     # A checkout already exists: verify it is actually ours before reusing
     # it, so a re-run never silently keeps a different repository.
-    if ! origin="$(git -C "$checkout" remote get-url origin 2>/dev/null)"; then
+    # Read the file: the checkout belongs to the service user, and git refuses
+    # to open another user's repository when this script re-runs as root.
+    if ! origin="$(git config --file "$checkout/.git/config" remote.origin.url 2>/dev/null)"; then
       echo "error: $checkout is a git checkout but has no readable origin remote; expected '$REPO_CLONE_URL'" >&2
       exit 1
     fi
