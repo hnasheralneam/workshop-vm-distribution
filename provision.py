@@ -90,6 +90,10 @@ PORT_TIMEOUTS = {"ssh": 300, "vnc": 300, "rdp": 900}
 
 RECLAIM_IP_TIMEOUT_CAP = 180
 
+# Shared range estates scope the API token to one resource pool;
+# cloning into no pool needs /vms VM.Allocate, which it does not have.
+WORKSHOP_POOL = os.getenv("WORKSHOP_POOL", "")
+
 
 def default_config():
     return {
