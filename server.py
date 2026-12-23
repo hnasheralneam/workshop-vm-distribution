@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import json
+import math
 import os
 import random
 import re
@@ -11,6 +12,7 @@ import time
 import uuid
 from functools import wraps
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, request, send_from_directory
@@ -29,7 +31,7 @@ load_dotenv()
 BASE_DIR = Path(__file__).parent
 POOL_FILE = BASE_DIR / "pool.json"
 CONFIGS_FILE = BASE_DIR / "configs.json"
-REAP_INTERVAL_SECONDS = 60
+REAP_INTERVAL_SECONDS = int(os.getenv("REAP_INTERVAL_SECONDS", "60"))
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
 MAX_VMS = int(os.getenv("MAX_VMS", "2"))
 # Prebind handoff: a trusted caller sends a one-time join code with a claim;
@@ -45,6 +47,8 @@ PUBLIC_URL = os.getenv("PUBLIC_URL", "").rstrip("/")
 JOIN_CODE_RE = re.compile(r"^[A-Z0-9]{4,64}$")
 
 app = Flask(__name__, static_folder=None)
+# Reject oversized request bodies with a JSON 413 instead of reading them.
+app.config["MAX_CONTENT_LENGTH"] = 64 * 1024
 VISITOR_COOKIE = "visitor"
 
 
@@ -52,9 +56,10 @@ def browser_key():
     """Who a request counts against: one browser, not its whole network.
 
     The User-Agent alone is identical across a lab of managed laptops, so a
-    random cookie set by the portal page separates those. Only a short hash is
-    kept, in memory. A client can fake both, so this shares capacity fairly
-    but does not stop a determined attacker."""
+    random cookie set by the portal page separates those. The key feeds the
+    rate limits (kept in memory) and the per-visitor VM cap (only a short
+    hash of it is stored on claimed pool entries). A client can fake both,
+    so this shares capacity fairly but does not stop a determined attacker."""
     parts = (request.headers.get("User-Agent", ""),
              request.cookies.get(VISITOR_COOKIE, ""))
     digest = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
@@ -74,6 +79,11 @@ def rate_limited(exc):
     return jsonify(detail="Too many requests. Please wait a minute and try again."), 429
 
 
+@app.errorhandler(413)
+def body_too_large(exc):
+    return jsonify(detail="Request body too large."), 413
+
+
 CLAIM_GRACE_SECONDS = 120
 
 #: A VM's default lifetime (and the lifetime of the Guacamole session minted
@@ -85,6 +95,16 @@ DEFAULT_VM_TTL_SECONDS = 7200
 #: keeps the VM alive, one that stops lets it expire.
 LEASE_SECONDS_MIN = 60
 LEASE_SECONDS_MAX = 24 * 3600
+
+#: Cap on how many VMs one admin action may request (env-overridable).
+MAX_VM_COUNT = int(os.getenv("MAX_VM_COUNT", "500"))
+
+#: Bounds on POST /api/admin/extend's ``hours``.
+MAX_EXTEND_HOURS = 720
+
+#: Cap on the pause credit POST /api/admin/pools/<code>/resume adds back to
+#: each VM's lease (30 days).
+PAUSED_S_MAX = 30 * 86400
 
 
 def is_expired(entry, grace=0):
@@ -126,20 +146,43 @@ def find_entry(entries, uid, url):
     return next((e for e in entries if identity_match(e, uid, url)), None)
 
 
+class ConfigsCorruptError(RuntimeError):
+    """configs.json exists but does not parse as JSON."""
+
+
 def load_configs():
     if not CONFIGS_FILE.exists():
         return {}
     with open(CONFIGS_FILE, "r") as f:
         try:
             return json.load(f)
-        except json.JSONDecodeError:
-            return {}
+        except json.JSONDecodeError as exc:
+            applog.log.error(f"configs.json is corrupt: {exc}")
+            raise ConfigsCorruptError(f"configs.json is corrupt: {exc}") from exc
+
+
+@app.errorhandler(ConfigsCorruptError)
+def configs_corrupt(exc):
+    # A corrupt configs.json must never look like "no pools, nothing paused":
+    # fail loudly instead of serving claims or reaping paused pools.
+    return jsonify(detail="The portal configuration is unreadable right now. "
+                          "Please contact the administrator."), 503
 
 
 def entry_ttl(entry):
-    """The lifetime a pool gives a VM (initial lease and idle timeout)."""
+    """The lifetime a pool gives a VM (initial lease and idle timeout).
+
+    Clamped to the range the admin routes accept, so a pre-existing
+    out-of-range ``guac_link_ttl_seconds`` in configs.json cannot mint
+    absurdly short or long leases; an unparseable value falls back to the
+    default."""
     config = load_configs().get(entry_ref(entry))
-    return (config or {}).get("guac_link_ttl_seconds", DEFAULT_VM_TTL_SECONDS)
+    ttl = (config or {}).get("guac_link_ttl_seconds", DEFAULT_VM_TTL_SECONDS)
+    try:
+        ttl = int(ttl)
+    except (TypeError, ValueError):
+        ttl = DEFAULT_VM_TTL_SECONDS
+    return min(max(ttl, provision.GUAC_LINK_TTL_MIN), provision.GUAC_LINK_TTL_MAX)
 
 
 def remaining_ttl(entry, now=None):
@@ -178,9 +221,42 @@ def normalize_code(code):
     return code.strip().upper() if isinstance(code, str) else ""
 
 
+class InvalidJsonBody(Exception):
+    """The request body is not a JSON object (or holds NaN/Infinity)."""
+
+
+@app.errorhandler(InvalidJsonBody)
+def invalid_json_body(exc):
+    return jsonify(detail=str(exc)), 400
+
+
+def _reject_non_finite(value):
+    """Reject NaN/Infinity anywhere in a parsed JSON body.
+
+    Python's json accepts them as literals; without this, int(Infinity)
+    raises OverflowError and a client error becomes a 500."""
+    if isinstance(value, float) and not math.isfinite(value):
+        raise InvalidJsonBody("Non-finite numbers (NaN/Infinity) are not allowed.")
+    if isinstance(value, dict):
+        for item in value.values():
+            _reject_non_finite(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_non_finite(item)
+
+
 def json_body():
+    """The request's JSON object body; {} for a body-less request.
+
+    A non-empty body that does not parse to a JSON object is a client
+    error, not an empty request."""
+    if not request.get_data():
+        return {}
     body = request.get_json(silent=True)
-    return body if isinstance(body, dict) else {}
+    if not isinstance(body, dict):
+        raise InvalidJsonBody("Request body must be a JSON object.")
+    _reject_non_finite(body)
+    return body
 
 
 def prebind_authorized():
@@ -207,6 +283,35 @@ def engine_request():
     A class joining at once makes one backend claim and poll for everyone; the
     limits are for individual browsers, not for one trusted backend."""
     return prebind_authorized()
+
+
+def claimant_key():
+    """The claim-counting identity for this request, or None for trusted
+    backends (exempt from the per-visitor VM cap). Only a short hash is
+    stored on pool entries — never the raw address or cookie."""
+    if engine_request():
+        return None
+    return hashlib.sha256(browser_key().encode()).hexdigest()[:16]
+
+
+def active_claims(key):
+    """VMs this visitor currently holds: claimed, and not released, retired,
+    being destroyed or expired."""
+    return sum(1 for e in poolstore.load(POOL_FILE)
+               if e.get("claimant") == key and e.get("claimed")
+               and not e.get("released") and not e.get("retired")
+               and not e.get("destroying") and not is_expired(e))
+
+
+def over_claim_limit(key):
+    # Soft limit: clearing cookies mints a new identity, so this shares
+    # capacity fairly instead of stopping a determined attacker.
+    return key is not None and active_claims(key) >= MAX_VMS
+
+
+def claim_limit_response():
+    return jsonify(detail=f"You already have {MAX_VMS} machines. "
+                          "Release one to claim another."), 403
 
 
 def parse_prebind(body):
@@ -350,6 +455,8 @@ def finalize_reservation(entries, vmid, url, state, ttl):
             entry["expires_at"] = time.time() + ttl
             if "uid" not in entry:
                 entry["uid"] = uuid.uuid4().hex
+            if state.get("claimant"):
+                entry["claimant"] = state["claimant"]
             state["uid"] = entry["uid"]
             state["expires_at"] = entry["expires_at"]
             state["done"] = True
@@ -477,10 +584,14 @@ def reap_expired_vms():
                     destroy.build_config(), mode="expired",
                     skip_pool_codes=paused_codes)
                 applog.log.info(f"Reaper: destroyed {len(results)} expired VM(s)")
+            except ConfigsCorruptError as exc:
+                applog.log.error(f"Reaper: {exc}; skipping teardown this cycle")
             except Exception as exc:
                 applog.log.info(f"Reaper: teardown failed, will retry next cycle: {exc}")
         try:
             sweep_ghost_vms()
+        except ConfigsCorruptError as exc:
+            applog.log.error(f"Sweep: {exc}; skipping this cycle")
         except Exception as exc:
             applog.log.info(f"Sweep: failed, will retry next cycle: {exc}")
 
@@ -556,10 +667,14 @@ def claim():
             return jsonify(detail="Unknown code."), 404
         return claim_from_pool(config, prebind)
 
+    key = claimant_key()
+    if over_claim_limit(key):
+        return claim_limit_response()
+
     configs = load_configs()
     public_refs = {code for code, cfg in configs.items() if not cfg.get("private")}
 
-    state = {}
+    state = {"claimant": key}
 
     def reserve(entries):
         available = [entry for entry in entries if is_available(entry) and entry_ref(entry) in public_refs]
@@ -582,7 +697,7 @@ def claim():
     url, final_entry, transient = mint_or_prune(entry, ttl, predicate, "Claim")
     if url is None:
         if transient:
-            ticket = start_ticket(stage="connecting", prebind=prebind)
+            ticket = start_ticket(stage="connecting", prebind=prebind, claimant=key)
             threading.Thread(target=run_mint_retry, args=(ticket, final_entry, predicate, "Claim"), daemon=True).start()
             return jsonify(status="provisioning", stage="connecting", ticket=ticket), 202
         return jsonify(detail="VM is not reachable right now. Please contact your instructor."), 502
@@ -601,11 +716,13 @@ def provision_running_for(code):
         return bool(job and job["status"] == "running" and job.get("pool_code") == code)
 
 
-def start_ticket(stage="cloning", prebind=None):
+def start_ticket(stage="cloning", prebind=None, claimant=None):
     ticket = str(uuid.uuid4())
-    info = {"status": "provisioning", "stage": stage}
+    info = {"status": "provisioning", "stage": stage, "created_at": time.time()}
     if prebind:
         info["prebind"] = prebind
+    if claimant:
+        info["claimant"] = claimant
     with ticket_lock:
         prune_tickets_locked(time.time())
         redeem_tickets[ticket] = info
@@ -614,6 +731,7 @@ def start_ticket(stage="cloning", prebind=None):
 
 def run_claim_wait(ticket, config):
     code = normalize_code(config.get("pool_code"))
+    claimant = ticket_claimant(ticket)
     state = {}
     try:
         while True:
@@ -622,7 +740,7 @@ def run_claim_wait(ticket, config):
                            detail="The organizers have paused this competition.")
                 return
             running = provision_running_for(code)
-            state = {}
+            state = {"claimant": claimant}
 
             def reserve(entries):
                 available = [e for e in entries if is_available(e) and entry_ref(e) == code]
@@ -688,7 +806,7 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
             except Exception as exc:
                 applog.log.info(f"{log_prefix}: mint retry for VM {vmid}: {exc}")
                 continue
-            state = {}
+            state = {"claimant": ticket_claimant(ticket)}
             poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, vmid, url, state, ttl))
             if state.get("done"):
                 set_ticket(ticket, status="ready", url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
@@ -710,7 +828,10 @@ def claim_from_pool(config, prebind=None):
         return jsonify(detail="The organizers have paused this competition. "
                               "Your VM and score are safe; claiming returns "
                               "when they resume.", paused=True), 423
-    state = {}
+    key = claimant_key()
+    if over_claim_limit(key):
+        return claim_limit_response()
+    state = {"claimant": key}
 
     def reserve(entries):
         available = [entry for entry in entries if is_available(entry) and entry_ref(entry) == code]
@@ -731,7 +852,7 @@ def claim_from_pool(config, prebind=None):
         url, final_entry, transient = mint_or_prune(entry, ttl, predicate, "Claim")
         if url is None:
             if transient:
-                ticket = start_ticket(stage="connecting", prebind=prebind)
+                ticket = start_ticket(stage="connecting", prebind=prebind, claimant=key)
                 threading.Thread(target=run_mint_retry, args=(ticket, final_entry, predicate, "Claim"), daemon=True).start()
                 return jsonify(status="provisioning", stage="connecting", ticket=ticket, pool=pool_name), 202
             return jsonify(detail="VM is not reachable right now. Please try again."), 502
@@ -744,13 +865,13 @@ def claim_from_pool(config, prebind=None):
                        uid=state.get("uid"))
 
     if provision_running_for(code):
-        ticket = start_ticket(prebind=prebind)
+        ticket = start_ticket(prebind=prebind, claimant=key)
         threading.Thread(target=run_claim_wait, args=(ticket, config), daemon=True).start()
         return jsonify(status="provisioning", ticket=ticket, pool=pool_name), 202
 
     if not config.get("dispenser"):
         return jsonify(detail=f"No VMs available in pool {pool_name!r} right now."), 404
-    ticket = start_ticket(prebind=prebind)
+    ticket = start_ticket(prebind=prebind, claimant=key)
     threading.Thread(target=run_redeem_provision, args=(ticket, config), daemon=True).start()
     return jsonify(status="provisioning", ticket=ticket, pool=pool_name), 202
 
@@ -778,6 +899,22 @@ def validate():
         except Exception as exc:
             applog.log.info(f"Validate: mint failed for VM {entry['vmid']}: {exc}")
             return jsonify(valid=True, stale=True, uid=entry.get("uid"), expires_at=entry.get("expires_at"))
+        # The VM may have been released, destroyed or expired while the
+        # session was being minted; hand out the URL only if it is still
+        # servable.
+        state = {}
+
+        def recheck(entries):
+            current = next((e for e in entries if identity_match(e, uid, url)), None)
+            if (current is not None and current.get("claimed")
+                    and not current.get("released") and not current.get("destroying")
+                    and not is_expired(current)):
+                state["ok"] = True
+            return entries
+
+        poolstore.update(POOL_FILE, recheck)
+        if not state.get("ok"):
+            return jsonify(valid=False)
         return jsonify(valid=True, url=fresh, uid=entry.get("uid"), expires_at=entry.get("expires_at"))
 
     state = {}
@@ -789,6 +926,10 @@ def validate():
             return current
         expired["claimed"] = False
         expired["retired"] = True
+        state["expired_vmid"] = expired["vmid"]
+        # The replacement inherits the old machine's claim-counting identity
+        # so the swap does not change how many VMs this visitor holds.
+        state["claimant"] = expired.get("claimant")
         ref = entry_ref(expired)
         available = [e for e in current if is_available(e) and entry_ref(e) == ref]
         if available:
@@ -812,9 +953,22 @@ def validate():
     ttl = entry_ttl(replacement)
     fresh, final_entry, transient = mint_or_prune(replacement, ttl, predicate, "Validate")
     if fresh is None:
-        if transient and final_entry is not None:
-            poolstore.update(POOL_FILE, lambda es: unreserve(es, final_entry["vmid"]))
-        return jsonify(valid=False, expired=True, detail="Could not prepare a replacement machine. Please try again.")
+        # No replacement could be prepared. Put the old machine back to
+        # claimed (keeping retired=True so it never re-circulates) and release
+        # the replacement's reservation, so the player can retry. This works
+        # only until the reaper destroys the expired VM (~1 minute); after
+        # that the entry is gone and validation reports it unavailable.
+        def restore(entries):
+            for e in entries:
+                if e["vmid"] == state["expired_vmid"] and e.get("retired"):
+                    e["claimed"] = True
+            if final_entry is not None:
+                entries = unreserve(entries, final_entry["vmid"])
+            return entries
+
+        poolstore.update(POOL_FILE, restore)
+        return jsonify(valid=False, expired=True, retry=True,
+                       detail="Could not prepare a replacement machine. Please try again.")
 
     poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], fresh, state, ttl))
     if not state.get("done"):
@@ -853,14 +1007,24 @@ def reconnect():
 
     def finalize(entries):
         for e in entries:
-            if identity_match(e, uid, url) and e.get("claimed"):
-                e["prev_url"] = e.get("url")
-                e["url"] = fresh
-                state["done"] = True
+            if identity_match(e, uid, url):
+                # Recheck under the lock: the VM may have been released,
+                # destroyed or expired while the session was being minted.
+                if (e.get("claimed") and not e.get("released")
+                        and not e.get("destroying") and not is_expired(e)):
+                    e["prev_url"] = e.get("url")
+                    e["url"] = fresh
+                    state["done"] = True
+                else:
+                    state["gone"] = e
         return entries
 
     poolstore.update(POOL_FILE, finalize)
     if not state.get("done"):
+        gone = state.get("gone")
+        if gone is not None and (gone.get("released") or gone.get("destroying")
+                                 or is_expired(gone)):
+            return jsonify(valid=False, expired=True), 410
         return jsonify(valid=False), 404
     return jsonify(valid=True, url=fresh, uid=entry.get("uid"), expires_at=entry.get("expires_at"))
 
@@ -876,15 +1040,32 @@ def release():
     def mark_released(entries):
         for entry in entries:
             if identity_match(entry, uid, url) and entry.get("claimed"):
+                if entry.get("released") or entry.get("destroying"):
+                    # Repeat release while the entry still exists: already
+                    # handled, stay idempotent and never re-destroy.
+                    state["entry"] = entry
+                    state["again"] = True
+                    continue
                 entry["expires_at"] = time.time()
                 entry["released"] = True
+                # Claim the destroy so the reaper and other teardown passes
+                # skip this VM while the background thread works on it.
+                entry["destroying"] = True
                 state["entry"] = entry
         return entries
 
     poolstore.update(POOL_FILE, mark_released)
     if "entry" not in state:
         return jsonify(detail="No assigned machine found."), 404
+    if state.get("again"):
+        return jsonify(released=True)
     entry = state["entry"]
+
+    def clear_destroying(entries):
+        for e in entries:
+            if e.get("vmid") == entry["vmid"] and e.get("destroying"):
+                del e["destroying"]
+        return entries
 
     def destroy_released():
         try:
@@ -892,7 +1073,12 @@ def release():
             proxmox = destroy.get_proxmox_client(config)
             destroy.destroy_worker(proxmox, config["proxmox_node"], entry["vmid"], f"workshop-{entry.get('student_id')}", applog.log.info)
         except Exception as exc:
-            applog.log.info(f"Release: destroying VM {entry['vmid']} failed, marked expired for reaper retry: {exc}")
+            # Drop our mark so the reaper retries the destroy next cycle.
+            applog.log.info(f"Release: destroying VM {entry['vmid']} failed, cleared destroying mark for reaper retry: {exc}")
+            try:
+                poolstore.update(POOL_FILE, clear_destroying)
+            except Exception as update_exc:
+                applog.log.info(f"Release: could not clear the destroying mark of VM {entry['vmid']}: {update_exc}")
             return
         poolstore.update(POOL_FILE, lambda es: [e for e in es if e.get("vmid") != entry["vmid"]])
 
@@ -904,10 +1090,29 @@ redeem_tickets = {}
 ticket_drop_at = {}
 
 
+def ticket_claimant(ticket):
+    """The claim-counting identity a ticket was created with, if any."""
+    with ticket_lock:
+        info = redeem_tickets.get(ticket)
+        return info.get("claimant") if info else None
+
+#: A ticket with no explicit retention (one still stuck in "provisioning"
+#: never reaches ready/error, so no drop time is ever set) is dropped this
+#: long after its creation, so redeem_tickets cannot grow without bound.
+TICKET_MAX_AGE_SECONDS = 86400
+
+
 def prune_tickets_locked(now):
-    for ticket in [t for t, at in ticket_drop_at.items() if at <= now]:
-        redeem_tickets.pop(ticket, None)
-        ticket_drop_at.pop(ticket, None)
+    for ticket in list(redeem_tickets):
+        drop_at = ticket_drop_at.get(ticket)
+        if drop_at is None:
+            created = redeem_tickets[ticket].get("created_at")
+            if created is None:
+                continue
+            drop_at = created + TICKET_MAX_AGE_SECONDS
+        if drop_at <= now:
+            redeem_tickets.pop(ticket, None)
+            ticket_drop_at.pop(ticket, None)
 
 
 def set_ticket(ticket, **fields):
@@ -930,6 +1135,7 @@ def find_pool_by_code(code):
 def run_redeem_provision(ticket, config):
     vmid = None
     code = normalize_code(config.get("pool_code"))
+    claimant = ticket_claimant(ticket)
     if pool_paused(code):
         set_ticket(ticket, status="error",
                    detail="The organizers have paused this competition.")
@@ -962,6 +1168,8 @@ def run_redeem_provision(ticket, config):
             "template_vm_password": config["template_vm_password"],
             "created_at": time.time(),
         }
+        if claimant:
+            entry["claimant"] = claimant
         provision.append_pool_entries(config["url_output_file"], [entry])
         set_ticket(ticket, status="ready", url=url, expires_at=expires_at, uid=entry["uid"])
     except Exception as exc:
@@ -1004,9 +1212,20 @@ def redeem_status(ticket):
     # Never hand the join code back to ticket holders.
     snapshot.pop("prebind", None)
     snapshot.pop("prebind_attached", None)
+    snapshot.pop("claimant", None)
     if snapshot.get("status") == "ready" and snapshot.get("uid"):
         if pending_attach:
-            attach_prebind(*pending_attach)
+            try:
+                attach_prebind(*pending_attach)
+            except Exception as exc:
+                # The flag was set before the attach; reset it under the lock
+                # so the next poll retries (open_vm also runs the join at open
+                # time as a fallback).
+                applog.log.info(f"Redeem {ticket}: prebind attach failed: {exc}")
+                with ticket_lock:
+                    info = redeem_tickets.get(ticket)
+                    if info is not None:
+                        info["prebind_attached"] = False
         snapshot["open_url"] = open_url_for(snapshot["uid"])
     return jsonify(snapshot)
 
@@ -1037,6 +1256,21 @@ def prebind_update():
     return jsonify(ok=True)
 
 
+def open_gone_response(entry, prebind):
+    """The /api/open "gone" response for entry, or None when it is servable."""
+    back_url = prebind.get("back_url", "") if isinstance(prebind, dict) else ""
+    if entry is None:
+        return jsonify(valid=False, detail="This VM is no longer available."), 404
+    if entry.get("released"):
+        return jsonify(valid=False, detail="This VM was released.",
+                       back_url=back_url), 410
+    if entry.get("destroying") or not entry.get("claimed") or is_expired(entry):
+        return jsonify(valid=False, expired=True,
+                       detail="This VM has expired. Go back to the competition page and get a new one.",
+                       back_url=back_url), 410
+    return None
+
+
 @app.route("/api/open/<uid>", methods=["POST"])
 @limiter.limit("30/minute")
 def open_vm(uid):
@@ -1050,7 +1284,7 @@ def open_vm(uid):
                        back_url=prebind.get("back_url", "")), 410
     if pool_paused(entry_ref(entry)):
         return paused_response(prebind.get("back_url", ""))
-    if not entry.get("claimed") or is_expired(entry):
+    if entry.get("destroying") or not entry.get("claimed") or is_expired(entry):
         return jsonify(valid=False, expired=True,
                        detail="This VM has expired. Go back to the competition page and get a new one.",
                        back_url=prebind.get("back_url", "")), 410
@@ -1061,20 +1295,34 @@ def open_vm(uid):
         return jsonify(valid=False, detail="Could not reach the VM. Try again in a moment.",
                        back_url=prebind.get("back_url", "")), 502
 
+    state = {}
+
     def refresh(entries):
         for candidate in entries:
             if candidate.get("uid") == uid:
                 # Re-mint the session, not the machine's lease: reopening a
-                # link must not extend how long the box itself lives.
-                candidate["url"] = url
+                # link must not extend how long the box itself lives. The VM
+                # may have been released or destroyed while the session was
+                # being minted, so recheck its state under the lock.
+                if (candidate.get("claimed") and not candidate.get("released")
+                        and not candidate.get("destroying") and not is_expired(candidate)):
+                    candidate["url"] = url
+                    state["ok"] = True
+                else:
+                    state["gone"] = candidate
         return entries
 
     poolstore.update(POOL_FILE, refresh)
+    if not state.get("ok"):
+        return open_gone_response(state.get("gone"), prebind)
     joined, detail = True, None
     if prebind and not prebind.get("done") and prebind.get("code"):
         with _prebind_lock(uid):
             current = next((e for e in poolstore.load(POOL_FILE)
-                            if e.get("uid") == uid), entry)
+                            if e.get("uid") == uid), None)
+            gone = open_gone_response(current, prebind)
+            if gone is not None:
+                return gone
             current_prebind = (current.get("prebind")
                                if isinstance(current.get("prebind"), dict) else {})
             if current_prebind.get("done"):
@@ -1152,6 +1400,25 @@ def open_page(uid):
                                      headers={"Cache-Control": "no-store"}))
 
 
+def _same_origin(origin):
+    """True when an Origin header matches this request's host."""
+    try:
+        parts = urlsplit(origin)
+    except ValueError:
+        return False
+    if not parts.hostname:
+        return False
+    host = request.host.lower()
+    origin_host = parts.netloc.lower()
+    # Browsers omit default ports from one side or the other.
+    for suffix in (":80", ":443"):
+        if host.endswith(suffix):
+            host = host[:-len(suffix)]
+        if origin_host.endswith(suffix):
+            origin_host = origin_host[:-len(suffix)]
+    return origin_host == host
+
+
 def admin_required(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
@@ -1163,14 +1430,35 @@ def admin_required(f):
             return jsonify(detail="Authentication required."), 401, {
                 "WWW-Authenticate": 'Basic realm="Admin"'
             }
+        # Browsers auto-attach cached Basic credentials to cross-site
+        # requests, so state-changing methods also check the fetch metadata.
+        # Requests with neither header (curl, trusted backends) still work.
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            site = request.headers.get("Sec-Fetch-Site", "").lower()
+            if site == "cross-site":
+                return jsonify(detail="Cross-site request refused."), 403
+            origin = request.headers.get("Origin", "")
+            if origin and site != "same-origin" and not _same_origin(origin):
+                return jsonify(detail="Cross-origin request refused."), 403
         return f(*args, **kwargs)
     return wrapper
+
+
+#: A job's log keeps only its last lines; a long provisioning run must not
+#: grow jobs[kind]["log"] without bound.
+JOB_LOG_MAX_LINES = 2000
+
+
+def job_log_append(job, message):
+    job["log"].append(str(message))
+    if len(job["log"]) > JOB_LOG_MAX_LINES:
+        del job["log"][:len(job["log"]) - JOB_LOG_MAX_LINES]
 
 
 def job_log_appender(job):
     def append(message):
         applog.log.info(message)
-        job["log"].append(str(message))
+        job_log_append(job, message)
     return append
 
 
@@ -1200,7 +1488,7 @@ def start_job(kind, target, *target_args, pool_code=None):
             job["status"] = "error"
             job["error"] = str(exc)
             applog.log.error(f"Job failed: {exc}")
-            job["log"].append(f"❌ Job failed: {exc}")
+            job_log_append(job, f"❌ Job failed: {exc}")
         finally:
             job["finished_at"] = time.time()
 
@@ -1252,6 +1540,7 @@ def admin_provision():
     try:
         config = provision.build_config(body)
         provision.require_template_fields(config)
+        provision.require_config_ranges(config, MAX_VM_COUNT)
     except (ValueError, TypeError) as exc:
         return jsonify(detail=f"Invalid configuration: {exc}"), 400
 
@@ -1336,6 +1625,11 @@ def admin_update_pool(code):
     try:
         config = provision.build_config({**saved, **overrides})
         provision.require_template_fields(config)
+        # Only range-check the keys this request actually overrides, so a
+        # pre-existing out-of-range value it does not touch keeps working.
+        provision.require_config_ranges(
+            config, MAX_VM_COUNT,
+            fields=overrides.keys() & {"vm_count", "guac_link_ttl_seconds"})
     except (ValueError, TypeError) as exc:
         return jsonify(detail=f"Invalid configuration: {exc}"), 400
 
@@ -1400,11 +1694,18 @@ def admin_redeploy():
         return jsonify(detail="count must be an integer."), 400
     if count < 1:
         return jsonify(detail="count must be at least 1."), 400
+    if count > MAX_VM_COUNT:
+        return jsonify(detail=f"count must be at most {MAX_VM_COUNT}."), 400
 
     state = {}
 
     def save(configs):
         if code in configs:
+            # Remember the previous values so a busy job slot can roll the
+            # save back (mirroring admin_provision's rollback).
+            state["previous"] = {k: configs[code][k]
+                                 for k in ("vm_count", "modified_at")
+                                 if k in configs[code]}
             configs[code]["vm_count"] = count
             configs[code]["modified_at"] = time.time()
             state["done"] = True
@@ -1427,6 +1728,20 @@ def admin_redeploy():
 
     job = start_job("provision", provision.run_parallel_provisioning, config, count, pool_code=normalize_code(config.get("pool_code")))
     if job is None:
+        # The job slot is busy: nothing was deployed, so restore the previous
+        # vm_count/modified_at instead of leaving the new count saved.
+        previous = state.get("previous") or {}
+
+        def rollback(configs):
+            if code in configs:
+                for key in ("vm_count", "modified_at"):
+                    if key in previous:
+                        configs[code][key] = previous[key]
+                    else:
+                        configs[code].pop(key, None)
+            return configs
+
+        poolstore.update(CONFIGS_FILE, rollback, dict)
         return jsonify(detail="A provision job is already running."), 409
     return jsonify(job_id=job["id"])
 
@@ -1459,8 +1774,8 @@ def admin_extend():
     hours = body.get("hours")
     if not isinstance(hours, int) or isinstance(hours, bool):
         return jsonify(detail="hours must be an integer."), 400
-    if hours < 1:
-        return jsonify(detail="hours must be at least 1."), 400
+    if not 1 <= hours <= MAX_EXTEND_HOURS:
+        return jsonify(detail=f"hours must be between 1 and {MAX_EXTEND_HOURS}."), 400
     vmid = body.get("vmid")
     state = {}
 
@@ -1695,6 +2010,10 @@ def admin_resume_pool(code):
     except (TypeError, ValueError):
         paused_s = max(0.0, time.time() - float(paused_at))
     paused_s = max(0.0, paused_s)
+    # Clamp, don't reject: a pool legitimately paused longer than 30 days
+    # must still be able to resume — only the credit added back to each
+    # VM's lease is capped at 30 days.
+    paused_s = min(paused_s, PAUSED_S_MAX)
     if _pool_job_running(code):
         return jsonify(detail="A job is already running for this pool."), 409
     _pause_pool_state(code, pause_state="resuming")
@@ -1772,9 +2091,20 @@ def ensure_uids(entries):
 
 
 def startup():
-    configs = poolstore.update(CONFIGS_FILE, normalize_configs, dict)
+    try:
+        configs = poolstore.update(CONFIGS_FILE, normalize_configs, dict)
+    except json.JSONDecodeError as exc:
+        # Refuse to start on a corrupt configs.json: running with an empty
+        #-looking configuration would unpause pools and misreap VMs.
+        applog.log.error(f"configs.json is corrupt ({exc}); refusing to start. "
+                         f"Repair or restore {CONFIGS_FILE} and restart the service.")
+        raise SystemExit(f"configs.json is corrupt: {exc}; refusing to start") from exc
     poolstore.update(POOL_FILE, lambda entries: ensure_uids(migrate_pool_entries([{k: v for k, v in e.items() if k not in ("reserved", "destroying", "claim_ttl_seconds")} for e in entries], configs)))
     applog.log.info(f"Loaded {len(poolstore.load(POOL_FILE))} VM(s) from {POOL_FILE}")
+    if provision.VERIFY_SSL is False:
+        applog.log.warning("Proxmox API TLS verification is DISABLED (VERIFY_SSL=false): "
+                           "API traffic, including the token, can be intercepted. Set "
+                           "VERIFY_SSL=true or VERIFY_SSL=/path/to/ca-bundle.pem in .env.")
     if REAP_INTERVAL_SECONDS > 0:
         threading.Thread(target=reap_expired_vms, daemon=True).start()
 

@@ -13,4 +13,7 @@ os.environ.update({
     "GUACAMOLE_INTERNAL_URL": "https://guac.invalid/guacamole",
     "GUACAMOLE_KEY": "0" * 32,
     "WORKSHOP_POOL": "",
+    # No background reaper thread during tests: they patch POOL_FILE per
+    # test and must not race a thread reading it.
+    "REAP_INTERVAL_SECONDS": "0",
 })

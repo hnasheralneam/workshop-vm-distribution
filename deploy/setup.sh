@@ -7,39 +7,88 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------
 # Configuration
+#
+# Resolution order for every setting: exported environment -> the previous
+# run's .env (ENV_FILE) -> the default / generation below. Re-running this
+# script therefore keeps existing credentials and settings instead of
+# replacing them, and write_env preserves keys it does not manage.
 # ---------------------------------------------------------------------------
 APP_DIR="${APP_DIR:-/opt/workshop-vm}"
 GUAC_STACK_DIR="${GUAC_STACK_DIR:-${APP_DIR}/guacamole_stack}"
 REPO_CLONE_URL="${REPO_CLONE_URL:-https://github.com/hnasheralneam/workshop-vm-distribution.git}"
+ENV_FILE="$APP_DIR/workshop-vm-distribution/.env"
 
 # Version tag for the Guacamole stack
 GUAC_IMAGE_TAG="${GUAC_IMAGE_TAG:-guacamole/guacamole:1.6.0}"
 GUAC_GUACD_TAG="${GUAC_GUACD_TAG:-guacamole/guacd:1.6.0}"
 
-# random secret key
-GUAC_JSON_KEY="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-32)"
+# default_var NAME DEFAULT [ENV_KEY]
+# Fill NAME from the previous run's .env (key ENV_KEY, default NAME) when it
+# is not exported, then fall back to DEFAULT. Exported values always win.
+default_var() {
+  local varname="$1" default="$2" envkey="${3:-$1}" raw="" value=""
+  if [[ -z "${!varname:-}" && -f "$ENV_FILE" ]]; then
+    raw="$(sed -n "s/^${envkey}=//p" "$ENV_FILE" | head -n1)"
+  fi
+  if [[ -n "$raw" ]]; then
+    if [[ "$raw" == \'*\' ]]; then
+      # Single-quoted (the optional settings): strip the quotes and undo the
+      # escaping write_env applied (\' -> ' first, then \\ -> \).
+      value="${raw:1:${#raw}-2}"
+      value="${value//\\\'/\'}"
+      value="${value//\\\\/\\}"
+    elif [[ "$raw" == \"*\" ]]; then
+      value="${raw:1:${#raw}-2}"
+    else
+      value="$raw"
+    fi
+  fi
+  if [[ -n "$value" ]]; then
+    printf -v "$varname" '%s' "$value"
+  else
+    printf -v "$varname" '%s' "${!varname:-$default}"
+  fi
+}
 
 # Proxmox + token target
-PROXMOX_URL="${PROXMOX_URL:-10.0.0.150}"
-PROXMOX_USER="${PROXMOX_USER:-root@pam}"
-PROXMOX_SOURCE_NODE="${PROXMOX_SOURCE_NODE:-proxmox}"
-PROXMOX_TOKEN_NAME="${PROXMOX_TOKEN_NAME:-}"
-PROXMOX_TOKEN_SECRET="${PROXMOX_TOKEN_SECRET:-}"
+default_var PROXMOX_URL "10.0.0.150"
+default_var PROXMOX_USER "root@pam"
+default_var PROXMOX_SOURCE_NODE "proxmox" PROXMOX_NODE
+default_var PROXMOX_TOKEN_NAME ""
+default_var PROXMOX_TOKEN_SECRET ""
 
 # Proxmox API TLS verification. Defaults to false (the lab host presents a
 # self-signed cert); an operator whose Proxmox has a proper CA exports
-# VERIFY_SSL=true (or 1/yes) and write_env honors it instead of overwriting
+# VERIFY_SSL=true (or 1/yes), or VERIFY_SSL=/path/to/ca-bundle.pem to verify
+# against a custom CA file, and default_var honors it instead of overwriting
 # the operator's choice with a hardcoded false.
-VERIFY_SSL="${VERIFY_SSL:-false}"
+default_var VERIFY_SSL "false"
 
 # Guacamole url is used to mint tokens, the public url is for students
-INTERNAL_GUAC_URL="${INTERNAL_GUAC_URL:-http://127.0.0.1:8080/guacamole}"
-PUBLIC_GUAC_URL="${PUBLIC_GUAC_URL:-http://127.0.0.1:8080/guacamole}"
+default_var INTERNAL_GUAC_URL "http://127.0.0.1:8080/guacamole" GUACAMOLE_INTERNAL_URL
+default_var PUBLIC_GUAC_URL "http://127.0.0.1:8080/guacamole" GUACAMOLE_URL
 
-# Random admin password
-ADMIN_PASSWORD="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-20)"
-ADMIN_PASSWORD_GENERATED=1
-PORT="${PORT:-5000}"
+# Secrets: reuse the previous run's values; only generate when there are none.
+default_var GUAC_JSON_KEY "" GUACAMOLE_KEY
+GUAC_JSON_KEY_GENERATED=""
+if [[ -z "$GUAC_JSON_KEY" ]]; then
+  GUAC_JSON_KEY="$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-32)"
+  GUAC_JSON_KEY_GENERATED=1
+fi
+
+default_var ADMIN_PASSWORD ""
+ADMIN_PASSWORD_GENERATED=""
+if [[ -z "$ADMIN_PASSWORD" ]]; then
+  ADMIN_PASSWORD="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-20)"
+  ADMIN_PASSWORD_GENERATED=1
+fi
+
+default_var PORT "5000"
+
+# Optional settings, reused from the previous .env when not exported.
+for name in WORKSHOP_POOL PUBLIC_URL PORTAL_API_SECRET PREBIND_COMMAND PREBIND_COMMAND_WINDOWS; do
+  default_var "$name" ""
+done
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -83,9 +132,11 @@ module_guac_compose() {
   chmod 755 "$GUAC_STACK_DIR/guacamole_home" "$GUAC_STACK_DIR/guacamole_home/extensions"
 
   # The stock guacamole:1.6.0 image auto-links guacamole-auth-json.jar into
-  # the runtime home when JSON_SECRET_KEY is set
-  sed -e "s|__GUAC_JSON_KEY__|${GUAC_JSON_KEY}|g" \
-      "$SCRIPT_DIR/../guacamole-docker-compose.yaml" > "$GUAC_STACK_DIR/compose.yaml"
+  # the runtime home when JSON_SECRET_KEY is set. compose.yaml embeds that
+  # key, so create it 0600 from the start (umask) and keep it 0600.
+  ( umask 077; sed -e "s|__GUAC_JSON_KEY__|${GUAC_JSON_KEY}|g" \
+      "$SCRIPT_DIR/../guacamole-docker-compose.yaml" > "$GUAC_STACK_DIR/compose.yaml" )
+  chmod 600 "$GUAC_STACK_DIR/compose.yaml"
 }
 
 module_guac_up() {
@@ -107,7 +158,21 @@ module_guac_up() {
 # 03 · workshop-vm-distribution app (clone, venv, dependencies)
 # ---------------------------------------------------------------------------
 module_app_clone() {
-  [[ -d "$APP_DIR/workshop-vm-distribution/.git" ]] || git clone --depth 1 "$REPO_CLONE_URL" "$APP_DIR/workshop-vm-distribution"
+  local checkout="$APP_DIR/workshop-vm-distribution" origin=""
+  if [[ -d "$checkout/.git" ]]; then
+    # A checkout already exists: verify it is actually ours before reusing
+    # it, so a re-run never silently keeps a different repository.
+    if ! origin="$(git -C "$checkout" remote get-url origin 2>/dev/null)"; then
+      echo "error: $checkout is a git checkout but has no readable origin remote; expected '$REPO_CLONE_URL'" >&2
+      exit 1
+    fi
+    if [[ "$origin" != "$REPO_CLONE_URL" ]]; then
+      echo "error: $checkout has origin '$origin', which does not match REPO_CLONE_URL '$REPO_CLONE_URL'; refusing to continue" >&2
+      exit 1
+    fi
+    return 0
+  fi
+  git clone --depth 1 "$REPO_CLONE_URL" "$checkout"
 }
 
 module_app_venv() {
@@ -121,8 +186,25 @@ module_app_venv() {
 # 04 · .env: proxmox + guacamole defaults the code reads via load_dotenv().
 # ---------------------------------------------------------------------------
 write_env() {
-  local path="$1" name value
-  {
+  local path="$1" name value line key known_key
+  # Keys this script manages; anything else in an existing .env is preserved
+  # verbatim so re-running setup.sh never drops operator settings.
+  local -a known=(PROXMOX_URL PROXMOX_USER PROXMOX_TOKEN_NAME PROXMOX_TOKEN_SECRET PROXMOX_NODE VERIFY_SSL GUACAMOLE_URL GUACAMOLE_INTERNAL_URL GUACAMOLE_KEY PORT LOG_FILE ADMIN_PASSWORD WORKSHOP_POOL PUBLIC_URL PORTAL_API_SECRET PREBIND_COMMAND PREBIND_COMMAND_WINDOWS)
+  local -a preserved=()
+  if [[ -f "$path" ]]; then
+    while IFS= read -r line; do
+      [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || continue
+      key="${line%%=*}"
+      known_key=""
+      for name in "${known[@]}"; do
+        if [[ "$name" == "$key" ]]; then known_key=1; break; fi
+      done
+      if [[ -z "$known_key" ]]; then
+        preserved+=("$line")
+      fi
+    done < "$path"
+  fi
+  ( umask 077; {
     echo "PROXMOX_URL=\"$PROXMOX_URL\""
     echo "PROXMOX_USER=\"$PROXMOX_USER\""
     if [[ -n "${PROXMOX_TOKEN_NAME:-}" ]]; then echo "PROXMOX_TOKEN_NAME=\"$PROXMOX_TOKEN_NAME\""; fi
@@ -138,19 +220,24 @@ write_env() {
     echo "PORT=$PORT"
     echo "LOG_FILE=\"server.log\""
     if [[ -n "$ADMIN_PASSWORD" ]]; then echo "ADMIN_PASSWORD=\"$ADMIN_PASSWORD\""; fi
-    # Optional settings, written only when exported. Single-quoted because
+    # Optional settings, written only when set. Single-quoted because
     # double quotes would turn the \a in a Windows path into a control character.
     for name in WORKSHOP_POOL PUBLIC_URL PORTAL_API_SECRET PREBIND_COMMAND PREBIND_COMMAND_WINDOWS; do
       value="${!name:-}"
       [[ -n "$value" ]] || continue
       printf '%s\n' "$value" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g" -e "s/^/$name='/" -e "s/\$/'/"
     done
-  } > "$path"
+    if [[ "${#preserved[@]}" -gt 0 ]]; then
+      echo
+      echo "# Kept from the previous .env (not managed by setup.sh):"
+      printf '%s\n' "${preserved[@]}"
+    fi
+  } > "$path" )
   chmod 600 "$path"
 }
 
 module_env() {
-  write_env "$APP_DIR/workshop-vm-distribution/.env"
+  write_env "$ENV_FILE"
 }
 
 # ---------------------------------------------------------------------------
@@ -198,8 +285,15 @@ module_systemd
 
 log "Deployment complete."
 log "  Portal on :${PORT:-5000} (students) + :8080 guacamole (JSON auth only, no login accounts)"
-log "  .env: $APP_DIR/workshop-vm-distribution/.env"
-echo "GUAC_JSON_KEY_HINT=$GUAC_JSON_KEY"
+log "  Secrets live in $ENV_FILE and $GUAC_STACK_DIR/compose.yaml (both mode 0600); nothing is printed to the terminal."
 if [[ -n "${ADMIN_PASSWORD_GENERATED:-}" ]]; then
-  echo "ADMIN_PASSWORD (generated, shown once) = $ADMIN_PASSWORD"
+  log "  A random admin password was generated and stored in $ENV_FILE."
+  log "  To output it: sudo grep '^ADMIN_PASSWORD=' '$ENV_FILE'"
+elif [[ -n "${ADMIN_PASSWORD:-}" ]]; then
+  log "  Admin password: reused from $ENV_FILE (unchanged)."
+fi
+if [[ -n "${GUAC_JSON_KEY_GENERATED:-}" ]]; then
+  log "  A random Guacamole JSON key was generated; it is stored as GUACAMOLE_KEY in $ENV_FILE and inside compose.yaml."
+else
+  log "  Guacamole JSON key: reused from the previous run (unchanged)."
 fi

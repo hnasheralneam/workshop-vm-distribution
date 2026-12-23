@@ -89,22 +89,25 @@ def run_teardown(config, mode="all", vmids=None, log=applog.log.info,
     target_vms = list_workshop_vms(proxmox, config["proxmox_node"])
 
     pool = load_pool(pool_output_file)
+    # VMs another pass (the reaper or a release) is already destroying.
+    marked_vmids = {entry['vmid'] for entry in pool if entry.get('destroying')}
 
+    picked = set()
     if mode == "specific":
         wanted = {int(v) for v in (vmids or [])}
         target_vms = [vm for vm in target_vms if vm.get('vmid') in wanted]
     elif mode == "expired":
         now = time.time()
         live_vmids = {vm['vmid'] for vm in target_vms}
-        picked = set()
-
         paused = {str(code) for code in (skip_pool_codes or ())}
 
         def mark(entries):
             for entry in entries:
                 if entry.get('pool_code') in paused or entry.get('pool') in paused:
                     continue
-                if entry.get('vmid') in live_vmids and not entry.get('reserved') and entry.get('expires_at') is not None and entry['expires_at'] < now:
+                if (entry.get('vmid') in live_vmids and not entry.get('reserved')
+                        and not entry.get('destroying')
+                        and entry.get('expires_at') is not None and entry['expires_at'] < now):
                     entry['destroying'] = True
                     picked.add(entry['vmid'])
             return entries
@@ -113,7 +116,20 @@ def run_teardown(config, mode="all", vmids=None, log=applog.log.info,
         target_vms = [vm for vm in target_vms if vm.get('vmid') in picked]
     else:
         tracked_vmids = {entry['vmid'] for entry in pool}
+        # Untracked workshop VMs are left alone (they may belong to another
+        # portal), but say so in the job log instead of skipping silently.
+        for vm in target_vms:
+            if vm.get('vmid') not in tracked_vmids:
+                log(f"[{vm['vmid']}] {vm.get('name')} is not tracked in the pool file; "
+                    f"leaving it alone (it may belong to another portal)")
         target_vms = [vm for vm in target_vms if vm.get('vmid') in tracked_vmids]
+
+    # Never double-destroy: skip VMs another pass is already destroying.
+    if marked_vmids:
+        for vm in target_vms:
+            if vm.get('vmid') in marked_vmids:
+                log(f"[{vm['vmid']}] already being destroyed by another pass; skipping")
+        target_vms = [vm for vm in target_vms if vm.get('vmid') not in marked_vmids]
 
     if not target_vms:
         log("No matching workshop VMs found. Nothing to destroy!")
@@ -123,37 +139,51 @@ def run_teardown(config, mode="all", vmids=None, log=applog.log.info,
 
     results = []
     deferred_vmids = set()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
-        futures = {
-            executor.submit(destroy_worker, proxmox, config["proxmox_node"], vm['vmid'], vm['name'], log): vm
-            for vm in target_vms
-        }
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+            futures = {
+                executor.submit(destroy_worker, proxmox, config["proxmox_node"], vm['vmid'], vm['name'], log): vm
+                for vm in target_vms
+            }
 
-        for future in concurrent.futures.as_completed(futures):
-            vm = futures[future]
+            for future in concurrent.futures.as_completed(futures):
+                vm = futures[future]
+                try:
+                    results.append(future.result())
+                    if pool_output_file:
+                        try:
+                            remaining_pool = poolstore.update(
+                                pool_output_file,
+                                lambda entries: [entry for entry in entries if entry.get('vmid') != vm['vmid']])
+                            log(f"Removed {vm['name']} ({vm['vmid']}) from pool ({len(remaining_pool)} entries remaining)")
+                        except Exception as exc:
+                            deferred_vmids.add(vm['vmid'])
+                            log(f"Pool write deferred, will retry at end ({exc})")
+                except Exception as exc:
+                    results.append(str(exc))
+    finally:
+        # Clear only this pass's own destroying marks (also when the pass
+        # failed), and retry the removal of VMs whose pool write was
+        # deferred. Marks owned by other passes are left untouched.
+        if pool_output_file and (picked or deferred_vmids):
+            def finalize_pool(entries):
+                kept = []
+                for entry in entries:
+                    if entry.get('vmid') in deferred_vmids:
+                        continue
+                    if entry.get('vmid') in picked and entry.get('destroying'):
+                        entry = {k: v for k, v in entry.items() if k != 'destroying'}
+                    kept.append(entry)
+                return kept
             try:
-                results.append(future.result())
-                if pool_output_file:
-                    try:
-                        remaining_pool = poolstore.update(
-                            pool_output_file,
-                            lambda entries: [entry for entry in entries if entry.get('vmid') != vm['vmid']])
-                        log(f"Removed {vm['name']} ({vm['vmid']}) from pool ({len(remaining_pool)} entries remaining)")
-                    except Exception as exc:
-                        deferred_vmids.add(vm['vmid'])
-                        log(f"Pool write deferred, will retry at end ({exc})")
+                remaining_pool = poolstore.update(pool_output_file, finalize_pool)
+                log(f"\nUpdated pool file: {pool_output_file} ({len(remaining_pool)} entries remaining)")
             except Exception as exc:
-                results.append(str(exc))
+                log(f"Pool final update failed ({exc}); destroying marks are cleared on restart")
 
     log("\n=== TEARDOWN COMPLETE ===")
     for result in results:
         log(result)
-
-    if pool_output_file:
-        remaining_pool = poolstore.update(
-            pool_output_file,
-            lambda entries: [{k: v for k, v in entry.items() if k != 'destroying'} for entry in entries if entry.get('vmid') not in deferred_vmids])
-        log(f"\nUpdated pool file: {pool_output_file} ({len(remaining_pool)} entries remaining)")
 
     return results
 

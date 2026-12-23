@@ -26,6 +26,11 @@ const provisionCloseBtn = document.getElementById("provision-close-btn");
 const polls = new Map();
 const poolTypes = new Map();
 const modalTickets = new Map();
+// Retry bookkeeping for validateVm's "replacement failed, try again" path:
+// bounded so a machine is never polled forever.
+const VALIDATE_RETRY_MS = 10000;
+const VALIDATE_RETRY_MAX = 6;
+const validateRetries = new Map();
 let pendingClaim = null;
 let provisionErrorMode = false;
 let lastProvisionError = "";
@@ -252,6 +257,7 @@ async function validateVm(vm) {
 		if (!response.ok) return;
 		const data = await response.json();
 		if (data.valid) {
+			validateRetries.delete(vm.uid || vm.url);
 			updateVm(vm, { uid: data.uid, url: data.url, expires_at: data.expires_at ?? undefined, stale: null });
 			if (data.stale) {
 				updateVm(vm, { stale: true });
@@ -260,8 +266,18 @@ async function validateVm(vm) {
 			return;
 		}
 		if (data.url) {
+			validateRetries.delete(vm.uid || vm.url);
 			updateVm(vm, { url: data.url, uid: data.uid || null, expires_at: data.expires_at ?? null });
 			setStatus("An expired machine was replaced with a new one.");
+		} else if (data.retry && (validateRetries.get(vm.uid || vm.url) || 0) < VALIDATE_RETRY_MAX) {
+			// The portal kept the old machine claimed so the replacement can be
+			// retried; ask again after a short delay instead of dropping the
+			// VM. Bounded (~1 minute): the reaper reclaims the old VM by then
+			// and validation fails honestly instead of retrying forever.
+			const key = vm.uid || vm.url;
+			validateRetries.set(key, (validateRetries.get(key) || 0) + 1);
+			setStatus("Replacing your machine…");
+			setTimeout(() => validateVm(vm), VALIDATE_RETRY_MS);
 		} else {
 			removeVm(vm);
 			setStatus("A machine is no longer available. Claim a new one below.");

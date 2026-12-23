@@ -25,6 +25,12 @@ load_dotenv()
 
 INT_FIELDS = {"template_vm_id", "guac_link_ttl_seconds", "vm_count"}
 
+#: Bounds on ``guac_link_ttl_seconds`` (a pool's per-VM lifetime): one minute
+#: to 30 days. The admin routes reject values outside this range and the
+#: portal clamps pre-existing ones to it.
+GUAC_LINK_TTL_MIN = 60
+GUAC_LINK_TTL_MAX = 30 * 86400
+
 SECRET_FIELDS = {"proxmox_token_secret", "template_vm_password", "guacamole_key"}
 
 GLOBAL_FIELDS = {
@@ -60,7 +66,20 @@ def _looks_like_missing_vm(exc):
     text = str(exc).lower()
     return status == 500 and ("does not exist" in text or "no such" in text)
 
-VERIFY_SSL = os.getenv("VERIFY_SSL", "false").lower() in ("true", "1", "yes")
+def _parse_verify_ssl(raw):
+    """VERIFY_SSL: true/1/yes verify against the default CAs; false/0/no/unset
+    disable verification; any other value is a path to a CA bundle file
+    (proxmoxer forwards it to requests' ``verify``, which accepts a path)."""
+    value = (raw or "").strip()
+    low = value.lower()
+    if low in ("true", "1", "yes"):
+        return True
+    if low in ("", "false", "0", "no"):
+        return False
+    return value
+
+
+VERIFY_SSL = _parse_verify_ssl(os.getenv("VERIFY_SSL", "false"))
 WORKSHOP_POOL = os.getenv("WORKSHOP_POOL", "")
 
 RECONNECT_IP_TIMEOUT = 30
@@ -132,6 +151,30 @@ def require_template_fields(config):
     missing = sorted(f for f in TEMPLATE_FIELDS if not config.get(f) and config.get(f) != 0)
     if missing:
         raise ValueError(f"Missing required field(s): {', '.join(missing)}")
+
+
+def require_config_ranges(config, max_vm_count, fields=None):
+    """Range caps on a built config; presence is require_template_fields' job.
+
+    ``max_vm_count`` is injected by the caller (the portal's MAX_VM_COUNT) so
+    the cap stays env-overridable in one place. ``fields`` restricts the
+    check to the named keys — an update route passes the keys the request
+    actually overrides, so a pre-existing out-of-range value it does not
+    touch keeps working."""
+    check = set(fields) if fields is not None else {"vm_count", "guac_link_ttl_seconds"}
+    if "vm_count" in check:
+        count = config.get("vm_count")
+        if (not isinstance(count, int) or isinstance(count, bool)
+                or not 1 <= count <= max_vm_count):
+            raise ValueError(
+                f"vm_count must be an integer between 1 and {max_vm_count}.")
+    if "guac_link_ttl_seconds" in check:
+        ttl = config.get("guac_link_ttl_seconds")
+        if ttl is not None and (not isinstance(ttl, int) or isinstance(ttl, bool)
+                                or not GUAC_LINK_TTL_MIN <= ttl <= GUAC_LINK_TTL_MAX):
+            raise ValueError(
+                f"guac_link_ttl_seconds must be an integer between "
+                f"{GUAC_LINK_TTL_MIN} and {GUAC_LINK_TTL_MAX}.")
 
 
 def get_proxmox_client(config):

@@ -79,7 +79,7 @@ changes the lifetime future claims on that pool get.
 ### Rate limits
 Limits are per person, never per network, so a class behind one address is not blocked by its own size. Per minute: 15 each for claiming, entering a code, reconnecting and releasing; 30 for opening a prebound link; 40 for refreshing held machines on page load; 60 for polling a VM being provisioned; 60 per admin action.
 
-A person is a hash of their address, User-Agent and a random `visitor` cookie that lasts a day; it is used for nothing else and kept only in memory. Callers sending a valid `X-Portal-Secret` skip the limits on claims, polling, join-code changes and releases. Because a client can fake a new identity, these limits do not stop password guessing: use a long random `ADMIN_PASSWORD`.
+A person is a hash of their address, User-Agent and a random `visitor` cookie that lasts a day; it keys the rate limits and the per-person VM cap (`MAX_VMS`), with only a short hash of it stored on claimed pool entries. Clearing cookies mints a new person, so the cap is a fair-share limit, not a hard boundary. Callers sending a valid `X-Portal-Secret` skip the limits on claims, polling, join-code changes and releases. Because a client can fake a new identity, these limits do not stop password guessing: use a long random `ADMIN_PASSWORD`.
 
 ## Prebound claims
 
