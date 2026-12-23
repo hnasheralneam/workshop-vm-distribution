@@ -363,19 +363,6 @@ def update_prebind(uid, **fields):
     poolstore.update(POOL_FILE, apply)
 
 
-_prebind_locks = {}
-_prebind_locks_guard = threading.Lock()
-
-
-def _prebind_lock(uid):
-    """One join attempt per machine at a time (single worker, many threads).
-
-    Two rapid opens of the same link would otherwise both run the join command;
-    the loser gets 'already joined' and shows a false error."""
-    with _prebind_locks_guard:
-        return _prebind_locks.setdefault(uid, threading.Lock())
-
-
 def prebind_argv(entry, code):
     """The join command for this machine's OS, from PREBIND_COMMAND(_WINDOWS).
 
@@ -468,14 +455,19 @@ def finalize_claim(final_entry, url, state, ttl):
     return bool(state.get("done"))
 
 
-def mint_or_prune(entry, ttl, pool_predicate, log_prefix):
+#: How long a web request may wait for a VM to report its address. Longer waits
+#: belong on a background thread, or a few dead VMs would hold every server thread.
+REQUEST_IP_TIMEOUT = 5
+
+
+def mint_or_prune(entry, ttl, pool_predicate, log_prefix, ip_timeout=REQUEST_IP_TIMEOUT):
     """Mint a session URL for entry. If its VM was removed externally, prune
     it from pool.json and retry once against another matching entry. Any other
     failure keeps the reservation and is reported as transient."""
     current = entry
     for _ in range(2):
         try:
-            return provision.mint_session_url(current, ttl), current, False
+            return provision.mint_session_url(current, ttl, ip_timeout=ip_timeout), current, False
         except provision.VMNotFoundError:
             applog.log.info(
                 f"{log_prefix}: VM {current['vmid']} not found on Proxmox "
@@ -563,18 +555,45 @@ def sweep_ghost_vms():
     applog.log.info(f"Sweep: pruned {len(ghost_vmids)} ghost VM(s) from pool.json")
 
 
+def clean_abandoned_builds():
+    """Destroy VMs whose build was cut off by a restart or crash."""
+    records = provision.abandoned_builds()
+    if not records:
+        return
+    tracked = {entry["vmid"] for entry in poolstore.load(POOL_FILE)}
+    config = destroy.build_config()
+    proxmox = destroy.get_proxmox_client(config)
+    node_name = config["proxmox_node"]
+    for record in records:
+        vmid, name = record["vmid"], record["name"]
+        try:
+            if vmid not in tracked:
+                try:
+                    vm = proxmox.nodes(node_name).qemu(vmid).config.get()
+                except Exception as exc:
+                    if not provision._looks_like_missing_vm(exc):
+                        raise
+                    vm = None
+                if vm is None and time.time() - record["created_at"] < 120:
+                    continue  # the clone request may still be on its way
+                if vm is not None and vm.get("lock"):
+                    continue  # still cloning; its name is not set yet
+                if vm is not None and vm.get("name") == name:
+                    applog.log.info(f"[{vmid}] Build of {name} was interrupted; destroying it")
+                    destroy.destroy_worker(proxmox, node_name, vmid, name, applog.log.info)
+            provision.end_build(vmid)
+        except Exception as exc:
+            applog.log.info(f"[{vmid}] Cleaning up an interrupted build failed, will retry: {exc}")
+
+
 def reap_expired_vms():
-    """run_teardown also prunes the VMs it destroys from pool.json."""
+    """run_teardown also prunes the VMs it destroys from pool.json. It runs
+    alongside admin jobs: each pass marks the VMs it takes."""
     while True:
         time.sleep(REAP_INTERVAL_SECONDS)
         try:
             entries = poolstore.load(POOL_FILE)
         except (OSError, json.JSONDecodeError):
-            continue
-        with job_lock:
-            job_running = any(j and j["status"] == "running" for j in jobs.values())
-        if job_running:
-            applog.log.info("Reaper: skipping cycle, an admin job is running")
             continue
         if any(is_expired(entry) for entry in entries):
             try:
@@ -594,6 +613,10 @@ def reap_expired_vms():
             applog.log.error(f"Sweep: {exc}; skipping this cycle")
         except Exception as exc:
             applog.log.info(f"Sweep: failed, will retry next cycle: {exc}")
+        try:
+            clean_abandoned_builds()
+        except Exception as exc:
+            applog.log.info(f"Abandoned builds: check failed, will retry next cycle: {exc}")
 
 
 def remember_visitor(response):
@@ -758,7 +781,7 @@ def run_claim_wait(ticket, config):
                     return is_available(e) and entry_ref(e) == code
 
                 ttl = entry_ttl(entry)
-                url, final_entry, transient = mint_or_prune(entry, ttl, predicate, "Claim")
+                url, final_entry, transient = mint_or_prune(entry, ttl, predicate, "Claim", ip_timeout=None)
                 if url is not None and finalize_claim(final_entry, url, state, ttl):
                     set_ticket(ticket, status="ready", url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
                     return
@@ -892,7 +915,7 @@ def validate():
         return jsonify(valid=False, expired=is_expired(entry))
     if not is_expired(entry):
         try:
-            fresh = provision.mint_session_url(entry, remaining_ttl(entry))
+            fresh = provision.mint_session_url(entry, remaining_ttl(entry), ip_timeout=REQUEST_IP_TIMEOUT)
         except provision.VMNotFoundError:
             prune_removed("Validate", entry)
             return jsonify(valid=False)
@@ -995,7 +1018,7 @@ def reconnect():
     if is_expired(entry):
         return jsonify(valid=False, expired=True), 410
     try:
-        fresh = provision.mint_session_url(entry, remaining_ttl(entry))
+        fresh = provision.mint_session_url(entry, remaining_ttl(entry), ip_timeout=REQUEST_IP_TIMEOUT)
     except provision.VMNotFoundError:
         prune_removed("Reconnect", entry)
         return jsonify(valid=False, expired=True)
@@ -1171,6 +1194,7 @@ def run_redeem_provision(ticket, config):
         if claimant:
             entry["claimant"] = claimant
         provision.append_pool_entries(config["url_output_file"], [entry])
+        provision.end_build(vmid)
         set_ticket(ticket, status="ready", url=url, expires_at=expires_at, uid=entry["uid"])
     except Exception as exc:
         applog.log.info(f"Redeem provisioning failed: {exc}")
@@ -1179,8 +1203,10 @@ def run_redeem_provision(ticket, config):
                 dconfig = destroy.build_config()
                 proxmox = destroy.get_proxmox_client(dconfig)
                 destroy.destroy_worker(proxmox, dconfig["proxmox_node"], vmid, f"workshop-{student_id}", applog.log.info)
+                provision.end_build(vmid)
             except Exception as cleanup_exc:
-                applog.log.info(f"Redeem cleanup: destroying VM {vmid} failed: {cleanup_exc}")
+                applog.log.info(f"Redeem cleanup: destroying VM {vmid} failed, will retry: {cleanup_exc}")
+                provision.abandon_build(vmid)
         set_ticket(ticket, status="error", detail="Provisioning failed. Please try again.")
 
 
@@ -1256,44 +1282,46 @@ def prebind_update():
     return jsonify(ok=True)
 
 
-def open_gone_response(entry, prebind):
-    """The /api/open "gone" response for entry, or None when it is servable."""
+def open_gone(entry, prebind):
+    """The (body, status) for a VM that cannot be opened, or None when it can."""
     back_url = prebind.get("back_url", "") if isinstance(prebind, dict) else ""
     if entry is None:
-        return jsonify(valid=False, detail="This VM is no longer available."), 404
+        return {"valid": False, "detail": "This VM is no longer available."}, 404
     if entry.get("released"):
-        return jsonify(valid=False, detail="This VM was released.",
-                       back_url=back_url), 410
+        return {"valid": False, "detail": "This VM was released.",
+                "back_url": back_url}, 410
     if entry.get("destroying") or not entry.get("claimed") or is_expired(entry):
-        return jsonify(valid=False, expired=True,
-                       detail="This VM has expired. Go back to the competition page and get a new one.",
-                       back_url=back_url), 410
+        return {"valid": False, "expired": True,
+                "detail": "This VM has expired. Go back to the competition page and get a new one.",
+                "back_url": back_url}, 410
     return None
 
 
-@app.route("/api/open/<uid>", methods=["POST"])
-@limiter.limit("30/minute")
-def open_vm(uid):
-    """Mint a fresh session for a claimed VM and join it if not yet joined."""
-    entry = next((e for e in poolstore.load(POOL_FILE) if e.get("uid") == uid), None)
-    if entry is None:
-        return jsonify(valid=False, detail="This VM is no longer available."), 404
-    prebind = entry.get("prebind") if isinstance(entry.get("prebind"), dict) else {}
-    if entry.get("released"):
-        return jsonify(valid=False, detail="This VM was released.",
-                       back_url=prebind.get("back_url", "")), 410
-    if pool_paused(entry_ref(entry)):
-        return paused_response(prebind.get("back_url", ""))
-    if entry.get("destroying") or not entry.get("claimed") or is_expired(entry):
-        return jsonify(valid=False, expired=True,
-                       detail="This VM has expired. Go back to the competition page and get a new one.",
-                       back_url=prebind.get("back_url", "")), 410
+def entry_prebind(entry):
+    prebind = (entry or {}).get("prebind")
+    return prebind if isinstance(prebind, dict) else {}
+
+
+def find_uid(uid):
+    return next((e for e in poolstore.load(POOL_FILE) if e.get("uid") == uid), None)
+
+
+def prepare_open(uid):
+    """Mint a fresh session for a claimed VM and join it if not yet joined.
+
+    Returns (body, status). May wait minutes for a booting VM, so it runs on
+    an open job's thread and never on a web request's."""
+    entry = find_uid(uid)
+    prebind = entry_prebind(entry)
+    gone = open_gone(entry, prebind)
+    if gone is not None:
+        return gone
     try:
         url = provision.mint_session_url(entry, remaining_ttl(entry))
     except Exception as exc:
         applog.log.info(f"Open {uid}: mint failed: {exc}")
-        return jsonify(valid=False, detail="Could not reach the VM. Try again in a moment.",
-                       back_url=prebind.get("back_url", "")), 502
+        return {"valid": False, "detail": "Could not reach the VM. Try again in a moment.",
+                "back_url": prebind.get("back_url", "")}, 502
 
     state = {}
 
@@ -1304,34 +1332,89 @@ def open_vm(uid):
                 # link must not extend how long the box itself lives. The VM
                 # may have been released or destroyed while the session was
                 # being minted, so recheck its state under the lock.
-                if (candidate.get("claimed") and not candidate.get("released")
-                        and not candidate.get("destroying") and not is_expired(candidate)):
+                state["entry"] = candidate
+                if open_gone(candidate, prebind) is None:
                     candidate["url"] = url
-                    state["ok"] = True
-                else:
-                    state["gone"] = candidate
         return entries
 
     poolstore.update(POOL_FILE, refresh)
-    if not state.get("ok"):
-        return open_gone_response(state.get("gone"), prebind)
+    current = state.get("entry")
+    gone = open_gone(current, prebind)
+    if gone is not None:
+        return gone
+    prebind = entry_prebind(current)
     joined, detail = True, None
-    if prebind and not prebind.get("done") and prebind.get("code"):
-        with _prebind_lock(uid):
-            current = next((e for e in poolstore.load(POOL_FILE)
-                            if e.get("uid") == uid), None)
-            gone = open_gone_response(current, prebind)
-            if gone is not None:
-                return gone
-            current_prebind = (current.get("prebind")
-                               if isinstance(current.get("prebind"), dict) else {})
-            if current_prebind.get("done"):
-                joined, detail = True, None
-            else:
-                joined, detail = run_prebind_join(current, current_prebind)
-            prebind = current_prebind or prebind
-    return jsonify(valid=True, url=url, joined=joined, detail=detail,
-                   back_url=prebind.get("back_url", ""))
+    if prebind.get("code") and not prebind.get("done"):
+        joined, detail = run_prebind_join(current, prebind)
+    return {"valid": True, "url": url, "joined": joined, "detail": detail,
+            "back_url": prebind.get("back_url", "")}, 200
+
+
+#: A request that starts an open waits this long for it, so a healthy VM usually
+#: opens in one round trip. After that the page polls with the job id.
+OPEN_WAIT_SECONDS = 2
+OPEN_RESULT_SECONDS = 120
+
+_open_jobs = {}  # job id -> job
+_open_running = {}  # uid -> job id
+_open_lock = threading.Lock()
+
+
+def start_open_job(uid):
+    """(job, started): the VM's running open job, or a new one.
+
+    One at a time per VM: two rapid opens would otherwise both run the join
+    command, and the loser would show a false 'already joined' error."""
+    now = time.time()
+    with _open_lock:
+        for old in [k for k, j in _open_jobs.items()
+                    if j["result"] and now - j["finished_at"] > OPEN_RESULT_SECONDS]:
+            del _open_jobs[old]
+        if uid in _open_running:
+            return _open_jobs[_open_running[uid]], False
+        job = {"id": uuid.uuid4().hex, "uid": uid, "finished": threading.Event(),
+               "finished_at": 0.0, "result": None}
+        _open_jobs[job["id"]] = job
+        _open_running[uid] = job["id"]
+
+    def work():
+        try:
+            result = prepare_open(uid)
+        except Exception as exc:
+            applog.log.error(f"Open {uid} failed: {exc}")
+            result = {"valid": False, "detail": "Could not open the VM. Try again in a moment."}, 502
+        with _open_lock:
+            job["result"] = result
+            job["finished_at"] = time.time()
+            _open_running.pop(uid, None)
+        job["finished"].set()
+
+    threading.Thread(target=work, daemon=True).start()
+    return job, True
+
+
+@app.route("/api/open/<uid>", methods=["POST"])
+@limiter.limit("30/minute")
+def open_vm(uid):
+    """Open a VM: 200 with the session, or 202 with a job id to poll with."""
+    entry = find_uid(uid)
+    prebind = entry_prebind(entry)
+    if entry is not None and not entry.get("released") and pool_paused(entry_ref(entry)):
+        return paused_response(prebind.get("back_url", ""))
+    gone = open_gone(entry, prebind)
+    if gone is not None:
+        body, status = gone
+        return jsonify(body), status
+    with _open_lock:
+        job = _open_jobs.get(request.args.get("job", ""))
+    if job is None or job["uid"] != uid:
+        job, started = start_open_job(uid)
+        if started:
+            job["finished"].wait(OPEN_WAIT_SECONDS)
+    if job["result"] is None:
+        return jsonify(status="preparing", job=job["id"]), 202
+    body, status = job["result"]
+    return jsonify(body), status
 
 
 OPEN_PAGE = """<!doctype html>
@@ -1355,7 +1438,7 @@ color:var(--accent);text-decoration:none}
 a.btn:hover{background:var(--accent);color:#1f1a14}
 </style></head><body><main>
 <h1>Starting your VM</h1>
-<p id="msg"><span class="spin"></span>Preparing your session…</p>
+<p id="msg"><span class="spin"></span><span id="wait">Preparing your session…</span></p>
 <p id="sub" class="sub" style="display:none"></p>
 <div id="actions"></div>
 </main>
@@ -1363,7 +1446,7 @@ a.btn:hover{background:var(--accent);color:#1f1a14}
 (function(){
   var uid=(__UID__);
   var msg=document.getElementById("msg"), actions=document.getElementById("actions"),
-      sub=document.getElementById("sub");
+      sub=document.getElementById("sub"), wait=document.getElementById("wait");
   function show(text, links, detail){
     msg.textContent=text; actions.textContent="";
     if(detail){ sub.textContent=detail; sub.style.display="block"; }
@@ -1374,20 +1457,39 @@ a.btn:hover{background:var(--accent);color:#1f1a14}
       a.href=l.href; a.textContent=l.text; actions.appendChild(a);
     });
   }
-  fetch("/api/open/"+encodeURIComponent(uid),{method:"POST",headers:{"Accept":"application/json"}})
-    .then(function(r){return r.json().then(function(d){return d;}).catch(function(){return {};});})
-    .then(function(d){
-      if(d.valid&&d.url&&d.joined){ location.replace(d.url); return; }
-      if(d.valid&&d.url){
-        show("The VM itself is ready — you can open it now. Reopen this link in a moment to retry the automatic join.",
-             [{href:d.url,text:"Open the VM anyway"},{href:d.back_url,text:"Back to the competition"}],
-             d.detail||"");
-        return;
-      }
-      show(d.detail||"This VM is no longer available.",
-           [{href:d.back_url,text:"Back to the competition"}]);
-    })
-    .catch(function(){ show("Could not reach the portal. Reload to try again.",[]); });
+  var started=Date.now(), job="";
+  function again(){ setTimeout(open, 3000); }
+  function open(){
+    if(Date.now()-started>420000){
+      show("Your VM is taking too long to start. Reload to try again.",[]); return;
+    }
+    fetch("/api/open/"+encodeURIComponent(uid)+(job?"?job="+job:""),
+          {method:"POST",headers:{"Accept":"application/json"}})
+      .then(function(r){
+        if(r.status===429){ again(); return; }
+        return r.json().catch(function(){return {};}).then(function(d){
+          if(r.status===202){
+            job=d.job||"";
+            if(Date.now()-started>8000) wait.textContent="Waiting for your VM to finish starting…";
+            again(); return;
+          }
+          finish(d);
+        });
+      })
+      .catch(function(){ show("Could not reach the portal. Reload to try again.",[]); });
+  }
+  function finish(d){
+    if(d.valid&&d.url&&d.joined){ location.replace(d.url); return; }
+    if(d.valid&&d.url){
+      show("The VM itself is ready — you can open it now. Reopen this link in a moment to retry the automatic join.",
+           [{href:d.url,text:"Open the VM anyway"},{href:d.back_url,text:"Back to the competition"}],
+           d.detail||"");
+      return;
+    }
+    show(d.detail||"This VM is no longer available.",
+         [{href:d.back_url,text:"Back to the competition"}]);
+  }
+  open();
 })();
 </script></body></html>"""
 
@@ -1485,10 +1587,10 @@ def start_job(kind, target, *target_args, pool_code=None):
             target(*target_args, log=job_log_appender(job))
             job["status"] = "done"
         except Exception as exc:
-            job["status"] = "error"
-            job["error"] = str(exc)
             applog.log.error(f"Job failed: {exc}")
             job_log_append(job, f"❌ Job failed: {exc}")
+            job["error"] = str(exc)
+            job["status"] = "error"  # last: pollers stop reading here
         finally:
             job["finished_at"] = time.time()
 

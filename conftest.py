@@ -17,3 +17,11 @@ os.environ.update({
     # test and must not race a thread reading it.
     "REAP_INTERVAL_SECONDS": "0",
 })
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _build_records_in_tmp(tmp_path, monkeypatch):
+    import provision
+    monkeypatch.setattr(provision, "BUILDING_FILE", tmp_path / "building.json")

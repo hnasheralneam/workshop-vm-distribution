@@ -13,4 +13,6 @@ fi
 threads="${GUNICORN_THREADS:-32}"
 
 cd "$APP_ROOT"
-exec "$GUNICORN" -w 1 --threads "$threads" -b "0.0.0.0:${PORT:-5000}" server:app
+# Longer than a proxy or tunnel keeps idle connections (cloudflared: 90s), so it
+# never reuses one that gunicorn is just closing.
+exec "$GUNICORN" -w 1 --threads "$threads" --keep-alive 120 -b "0.0.0.0:${PORT:-5000}" server:app

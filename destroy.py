@@ -89,33 +89,11 @@ def run_teardown(config, mode="all", vmids=None, log=applog.log.info,
     target_vms = list_workshop_vms(proxmox, config["proxmox_node"])
 
     pool = load_pool(pool_output_file)
-    # VMs another pass (the reaper or a release) is already destroying.
-    marked_vmids = {entry['vmid'] for entry in pool if entry.get('destroying')}
-
-    picked = set()
+    tracked_vmids = {entry['vmid'] for entry in pool}
     if mode == "specific":
         wanted = {int(v) for v in (vmids or [])}
         target_vms = [vm for vm in target_vms if vm.get('vmid') in wanted]
-    elif mode == "expired":
-        now = time.time()
-        live_vmids = {vm['vmid'] for vm in target_vms}
-        paused = {str(code) for code in (skip_pool_codes or ())}
-
-        def mark(entries):
-            for entry in entries:
-                if entry.get('pool_code') in paused or entry.get('pool') in paused:
-                    continue
-                if (entry.get('vmid') in live_vmids and not entry.get('reserved')
-                        and not entry.get('destroying')
-                        and entry.get('expires_at') is not None and entry['expires_at'] < now):
-                    entry['destroying'] = True
-                    picked.add(entry['vmid'])
-            return entries
-
-        poolstore.update(pool_output_file, mark)
-        target_vms = [vm for vm in target_vms if vm.get('vmid') in picked]
-    else:
-        tracked_vmids = {entry['vmid'] for entry in pool}
+    elif mode != "expired":
         # Untracked workshop VMs are left alone (they may belong to another
         # portal), but say so in the job log instead of skipping silently.
         for vm in target_vms:
@@ -124,12 +102,37 @@ def run_teardown(config, mode="all", vmids=None, log=applog.log.info,
                     f"leaving it alone (it may belong to another portal)")
         target_vms = [vm for vm in target_vms if vm.get('vmid') in tracked_vmids]
 
-    # Never double-destroy: skip VMs another pass is already destroying.
-    if marked_vmids:
-        for vm in target_vms:
-            if vm.get('vmid') in marked_vmids:
-                log(f"[{vm['vmid']}] already being destroyed by another pass; skipping")
-        target_vms = [vm for vm in target_vms if vm.get('vmid') not in marked_vmids]
+    # Every mode marks what it takes, in one locked step, so passes running at
+    # the same time (reaper, release, admin) never destroy the same VM twice.
+    now = time.time()
+    candidates = {vm['vmid'] for vm in target_vms}
+    paused = {str(code) for code in (skip_pool_codes or ())}
+    picked = set()
+    busy = set()
+
+    def mark(entries):
+        for entry in entries:
+            if entry.get('vmid') not in candidates:
+                continue
+            if entry.get('destroying'):
+                busy.add(entry['vmid'])
+                continue
+            if mode == "expired" and (
+                    entry.get('pool_code') in paused or entry.get('pool') in paused
+                    or entry.get('reserved') or entry.get('expires_at') is None
+                    or entry['expires_at'] >= now):
+                continue
+            entry['destroying'] = True
+            picked.add(entry['vmid'])
+        return entries
+
+    if pool_output_file:
+        poolstore.update(pool_output_file, mark)
+    if mode == "expired":
+        target_vms = [vm for vm in target_vms if vm['vmid'] in picked]
+    for vmid in sorted(busy):
+        log(f"[{vmid}] already being destroyed by another pass; skipping")
+    target_vms = [vm for vm in target_vms if vm['vmid'] not in busy]
 
     if not target_vms:
         log("No matching workshop VMs found. Nothing to destroy!")

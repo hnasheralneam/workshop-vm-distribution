@@ -345,12 +345,61 @@ def allocate_vmid(proxmox, node):
         return vmid
 
 
+#: VMs being built, written before Proxmox is asked to create them. A record
+#: whose process is gone marks a VM that a restart left half-built.
+BUILDING_FILE = Path(__file__).resolve().parent / "building.json"
+
+
+def _process_token(pid):
+    """An id for one running process that a reused pid cannot match."""
+    try:
+        started = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except (OSError, IndexError):
+        return None
+    return f"{pid}:{started}:{boot}"
+
+
+def begin_build(vmid, name):
+    owner = _process_token(os.getpid())
+    if owner is None:
+        return  # no /proc: ownership cannot be checked, so never auto-destroy
+    record = {"vmid": vmid, "name": name, "owner": owner, "created_at": time.time()}
+    poolstore.update(BUILDING_FILE, lambda rs: [r for r in rs if r["vmid"] != vmid] + [record])
+
+
+def end_build(vmid):
+    """The VM is in the pool file, or gone. Best effort: a leftover record of a
+    pooled VM is harmless, but failing here would undo a finished build."""
+    try:
+        poolstore.update(BUILDING_FILE, lambda rs: [r for r in rs if r["vmid"] != vmid])
+    except (OSError, ValueError) as exc:
+        applog.log.info(f"[{vmid}] Could not clear the build record: {exc}")
+
+
+def abandon_build(vmid):
+    """Cleaning up a failed build failed too: leave the VM to the reaper."""
+    poolstore.update(BUILDING_FILE, lambda rs: [
+        {**r, "owner": ""} if r["vmid"] == vmid else r for r in rs])
+
+
+def abandoned_builds():
+    """Records whose process no longer runs (the CLI may be building as well)."""
+    try:
+        records = poolstore.load(BUILDING_FILE)
+    except FileNotFoundError:
+        return []
+    return [r for r in records
+            if not r["owner"] or _process_token(r["owner"].split(":")[0]) != r["owner"]]
+
+
 def clone_template(proxmox, config, student_id, log):
     node = proxmox.nodes(config["proxmox_node"])
     for attempt in range(3):
         vmid = allocate_vmid(proxmox, node)
         try:
             log(f"[{vmid}] Cloning template...")
+            begin_build(vmid, f"workshop-{student_id}")
             # sometimes, if the pool is not defined, permissions issues will ensure
             upid = node.qemu(config["template_vm_id"]).clone.post(
                     newid=vmid,
@@ -360,7 +409,10 @@ def clone_template(proxmox, config, student_id, log):
             )
             return vmid, upid
         except Exception as exc:
-            if attempt == 2 or "already exists" not in str(exc).lower():
+            taken = "already exists" in str(exc).lower()
+            if taken:
+                end_build(vmid)  # someone else's VM
+            if attempt == 2 or not taken:
                 raise CloneError(vmid, exc) from exc
 
 
@@ -411,8 +463,10 @@ def provision_worker(proxmox, config, student_id, log):
         try:
             from destroy import destroy_worker
             destroy_worker(proxmox, config["proxmox_node"], vmid, f"workshop-{student_id}", log)
+            end_build(vmid)
         except Exception as cleanup_exc:
-            log(f"[{vmid}] ⚠️ Cleanup failed, VM may be orphaned: {cleanup_exc}")
+            log(f"[{vmid}] ⚠️ Cleanup failed, the portal will retry: {cleanup_exc}")
+            abandon_build(vmid)
         raise
 
 
@@ -499,6 +553,7 @@ def run_parallel_provisioning(config, count=None, log=applog.log.info):
                 entries.append(entry)
                 try:
                     full_pool = append_pool_entries(pool_output_file, [entry])
+                    end_build(vmid)
                     log(f"✅ {student_id} is ready! Added to pool (now {len(full_pool)} total)")
                 except Exception as exc:
                     pending.append(entry)
@@ -508,6 +563,8 @@ def run_parallel_provisioning(config, count=None, log=applog.log.info):
 
     if pending:
         full_pool = append_pool_entries(pool_output_file, pending)
+        for entry in pending:
+            end_build(entry["vmid"])
         log(f"Flushed {len(pending)} deferred pool write(s) (now {len(full_pool)} total)")
 
     if results:
@@ -536,8 +593,11 @@ if __name__ == "__main__":
     run_parallel_provisioning(cli_config)
 
 
-def mint_session_url(entry, guac_link_ttl_seconds, log=applog.log.info):
-    """vm_count is a placeholder; build_config coerces it to int regardless."""
+def mint_session_url(entry, guac_link_ttl_seconds, log=applog.log.info, ip_timeout=None):
+    """vm_count is a placeholder; build_config coerces it to int regardless.
+
+    ``ip_timeout`` caps the wait for the guest agent to report an address; web
+    requests keep it short because the wait holds a server thread."""
     config = build_config({
         "template_vm_access_method": entry.get("access_method"),
         "template_vm_username": entry.get("template_vm_username"),
@@ -559,7 +619,7 @@ def mint_session_url(entry, guac_link_ttl_seconds, log=applog.log.info):
         raise RuntimeError(f"VM {vmid} status check failed: {exc}") from exc
     if status.get("status") != "running":
         raise RuntimeError(f"VM {vmid} is not running (status={status.get('status')})")
-    ip_timeout = min(IP_TIMEOUTS.get(config["template_vm_access_method"], RECONNECT_IP_TIMEOUT), RECLAIM_IP_TIMEOUT_CAP)
+    ip_timeout = ip_timeout or min(IP_TIMEOUTS.get(config["template_vm_access_method"], RECONNECT_IP_TIMEOUT), RECLAIM_IP_TIMEOUT_CAP)
     vm_ip = get_vm_ip(proxmox, config, vmid, timeout=ip_timeout)
     url, _ = generate_guac_url(config, vm_ip, entry.get("student_id") or f"vm-{vmid}")
     log(f"[{vmid}] Minted fresh session URL (ip={vm_ip})")

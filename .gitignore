@@ -1,6 +1,7 @@
 .env
 venv/
 pool.json
+building.json
 __pycache__/
 # per-OS override files (contain Proxmox/Guacamole secrets); backups; runtime logs
 .env-linux
