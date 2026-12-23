@@ -1350,9 +1350,14 @@ def prepare_open(uid):
             "back_url": prebind.get("back_url", "")}, 200
 
 
-#: A request that starts an open waits this long for it, so a healthy VM usually
-#: opens in one round trip. After that the page polls with the job id.
+#: The portal's own page (?poll=1) waits this long, so a healthy VM usually opens
+#: in one round trip, and then polls with the job id.
 OPEN_WAIT_SECONDS = 2
+#: Other callers, such as a scoring engine, expect one complete answer. They wait
+#: longer (under the engine's 45s timeout), but may hold only part of the threads.
+OPEN_FULL_WAIT_SECONDS = 40
+_open_waiters = threading.BoundedSemaphore(
+    max(1, int(os.getenv("GUNICORN_THREADS") or 32) * 5 // 8))
 OPEN_RESULT_SECONDS = 120
 
 _open_jobs = {}  # job id -> job
@@ -1396,7 +1401,8 @@ def start_open_job(uid):
 @app.route("/api/open/<uid>", methods=["POST"])
 @limiter.limit("30/minute")
 def open_vm(uid):
-    """Open a VM: 200 with the session, or 202 with a job id to poll with."""
+    """Open a VM: 200 with the session. With ?poll=1 a slow VM gives 202 and a
+    job id to poll with; without it, 503 after a long wait."""
     entry = find_uid(uid)
     prebind = entry_prebind(entry)
     if entry is not None and not entry.get("released") and pool_paused(entry_ref(entry)):
@@ -1409,10 +1415,19 @@ def open_vm(uid):
         job = _open_jobs.get(request.args.get("job", ""))
     if job is None or job["uid"] != uid:
         job, started = start_open_job(uid)
-        if started:
-            job["finished"].wait(OPEN_WAIT_SECONDS)
+        if request.args.get("poll"):
+            if started:
+                job["finished"].wait(OPEN_WAIT_SECONDS)
+        elif _open_waiters.acquire(blocking=False):
+            try:
+                job["finished"].wait(OPEN_FULL_WAIT_SECONDS)
+            finally:
+                _open_waiters.release()
     if job["result"] is None:
-        return jsonify(status="preparing", job=job["id"]), 202
+        if request.args.get("poll"):
+            return jsonify(status="preparing", job=job["id"]), 202
+        return jsonify(valid=False, detail="The VM is still starting. Try again in a moment.",
+                       back_url=prebind.get("back_url", "")), 503
     body, status = job["result"]
     return jsonify(body), status
 
@@ -1463,7 +1478,7 @@ a.btn:hover{background:var(--accent);color:#1f1a14}
     if(Date.now()-started>420000){
       show("Your VM is taking too long to start. Reload to try again.",[]); return;
     }
-    fetch("/api/open/"+encodeURIComponent(uid)+(job?"?job="+job:""),
+    fetch("/api/open/"+encodeURIComponent(uid)+"?poll=1"+(job?"&job="+job:""),
           {method:"POST",headers:{"Accept":"application/json"}})
       .then(function(r){
         if(r.status===429){ again(); return; }

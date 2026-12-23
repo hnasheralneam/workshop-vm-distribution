@@ -33,7 +33,7 @@ def portal(tmp_path, monkeypatch):
 
 def _poll(client, uid, job):
     for _ in range(200):
-        response = client.post(f"/api/open/{uid}?job={job}")
+        response = client.post(f"/api/open/{uid}?poll=1&job={job}")
         if response.status_code != 202:
             return response
         time.sleep(0.01)
@@ -48,7 +48,7 @@ def test_slow_open_returns_at_once_and_runs_only_once(portal, monkeypatch):
     monkeypatch.setattr(provision, "mint_session_url",
                         lambda *a, **k: (calls.append(1), release.wait(5), "http://g")[2])
     began = time.time()
-    replies = [client.post("/api/open/u1") for _ in range(40)]
+    replies = [client.post("/api/open/u1?poll=1") for _ in range(40)]
     assert time.time() - began < 2
     assert {r.status_code for r in replies} == {202}
     jobs = {r.get_json()["job"] for r in replies}
@@ -59,16 +59,40 @@ def test_slow_open_returns_at_once_and_runs_only_once(portal, monkeypatch):
     assert len(calls) == 1
 
 
+def test_plain_open_gets_one_complete_answer(portal, monkeypatch):
+    """A scoring engine calls once and does not poll."""
+    client, _, _ = portal
+    monkeypatch.setattr(provision, "mint_session_url",
+                        lambda *a, **k: (time.sleep(0.3), "http://g")[1])
+    reply = client.post("/api/open/u1")
+    assert reply.status_code == 200 and reply.get_json()["url"] == "http://g"
+
+
+def test_plain_opens_cannot_hold_every_thread(portal, monkeypatch):
+    client, _, _ = portal
+    release = threading.Event()
+    monkeypatch.setattr(provision, "mint_session_url",
+                        lambda *a, **k: (release.wait(5), "http://g")[1])
+    monkeypatch.setattr(server, "_open_waiters", threading.BoundedSemaphore(1))
+    assert server._open_waiters.acquire(blocking=False)
+    began = time.time()
+    reply = client.post("/api/open/u1")
+    assert reply.status_code == 503 and time.time() - began < 1
+    server._open_waiters.release()
+    release.set()
+    assert client.post("/api/open/u1").status_code == 200
+
+
 def test_open_result_is_only_for_its_own_vm(portal, monkeypatch):
     client, set_pool, _ = portal
     set_pool(_entry(1), _entry(2))
     release = threading.Event()
     monkeypatch.setattr(provision, "mint_session_url",
                         lambda entry, *a, **k: (release.wait(5), f"http://{entry['uid']}")[1])
-    job = client.post("/api/open/u1").get_json()["job"]
+    job = client.post("/api/open/u1?poll=1").get_json()["job"]
     release.set()
     _poll(client, "u1", job)
-    assert client.post(f"/api/open/u2?job={job}").get_json().get("url") != "http://u1"
+    assert client.post(f"/api/open/u2?poll=1&job={job}").get_json().get("url") != "http://u1"
 
 
 def test_release_during_a_slow_open_wins(portal, monkeypatch):
@@ -76,7 +100,7 @@ def test_release_during_a_slow_open_wins(portal, monkeypatch):
     release = threading.Event()
     monkeypatch.setattr(provision, "mint_session_url",
                         lambda *a, **k: (release.wait(5), "http://g")[1])
-    job = client.post("/api/open/u1").get_json()["job"]
+    job = client.post("/api/open/u1?poll=1").get_json()["job"]
     set_pool(_entry(1, released=True))
     release.set()
     assert _poll(client, "u1", job).status_code == 410
