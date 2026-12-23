@@ -50,6 +50,13 @@ TEMPLATE_FIELDS = {
 
 GROUPS = ("Workshop", "Challenge", "Generic")
 
+#: Fields that must hold strings when set. A non-string pool_name once saved
+#: without complaint and then crashed every sorted() pool listing — the
+#: public /api/types included — with "TypeError: '<' not supported between
+#: instances of 'int' and 'str'".
+STRING_FIELDS = {"pool_name", "template_vm_access_method",
+                 "template_vm_username", "template_vm_password", "group"}
+
 
 class VMNotFoundError(RuntimeError):
     pass
@@ -175,6 +182,21 @@ def require_config_ranges(config, max_vm_count, fields=None):
             raise ValueError(
                 f"guac_link_ttl_seconds must be an integer between "
                 f"{GUAC_LINK_TTL_MIN} and {GUAC_LINK_TTL_MAX}.")
+
+
+def require_string_fields(config, fields=None):
+    """Type check on the string fields (see STRING_FIELDS); presence and
+    ranges are the other require_* helpers' job.
+
+    ``fields`` restricts the check to the named keys, mirroring
+    require_config_ranges: an update route passes the keys the request
+    actually overrides, so a pre-existing bad value it does not touch keeps
+    working (and can be repaired by an update that does touch it)."""
+    check = set(fields) if fields is not None else STRING_FIELDS
+    for field in sorted(check):
+        value = config.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"{field} must be a string.")
 
 
 def get_proxmox_client(config):

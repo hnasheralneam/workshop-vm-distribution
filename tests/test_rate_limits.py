@@ -49,11 +49,27 @@ def test_a_network_has_no_cap_of_its_own(portal):
     assert {_claims(_browser(), 1)[0] for _ in range(150)} == {404}
 
 
-def test_admin_limit_is_per_person_too(portal):
+def test_admin_limit_is_per_address_not_per_browser(portal):
+    """Admin routes key on the client address alone: a second browser behind
+    the same address shares the bucket (the old per-browser key let each
+    cookie/UA mint a fresh one)."""
     first, second = _browser(), _browser()
     codes = [first.get("/api/admin/pools").status_code for _ in range(61)]
     assert codes[-1] == 429 and codes[-2] != 429
-    assert second.get("/api/admin/pools").status_code != 429
+    assert second.get("/api/admin/pools").status_code == 429
+
+
+def test_admin_limit_survives_user_agent_rotation(portal, monkeypatch):
+    """Rotating the User-Agent used to give every request a fresh bucket
+    (70 rotating-UA requests -> 70x401, zero 429: unthrottled brute-force).
+    Keyed on the address, the cap fires regardless of headers."""
+    monkeypatch.setattr(server, "ADMIN_PASSWORD", "pw")
+    client = server.app.test_client()
+    codes = [client.get("/api/admin/pools",
+                        headers={"User-Agent": f"rot-{i}/1.0"}).status_code
+             for i in range(70)]
+    assert codes[:60] == [401] * 60
+    assert set(codes[60:]) == {429}
 
 
 def test_join_page_identifies_its_visitor(portal):

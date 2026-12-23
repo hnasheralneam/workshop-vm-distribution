@@ -33,6 +33,10 @@ POOL_FILE = BASE_DIR / "pool.json"
 CONFIGS_FILE = BASE_DIR / "configs.json"
 REAP_INTERVAL_SECONDS = int(os.getenv("REAP_INTERVAL_SECONDS", "60"))
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD")
+# The Basic-auth username is part of the credential too (default matches the
+# long-standing "admin" login); an empty setting falls back to the default so
+# the username check can never be configured away.
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME") or "admin"
 MAX_VMS = int(os.getenv("MAX_VMS", "2"))
 # Prebind handoff: a trusted caller sends a one-time join code with a claim;
 # the portal runs the configured join command inside the VM when the player
@@ -64,6 +68,17 @@ def browser_key():
              request.cookies.get(VISITOR_COOKIE, ""))
     digest = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
     return f"{get_remote_address()}:{digest}"
+
+
+def admin_key():
+    """Rate-limit key for /admin and /api/admin/*: the client address alone.
+
+    The browser key is built from client-controlled inputs (User-Agent and
+    the visitor cookie), so keying admin auth by it let a password guesser
+    rotate either and mint a fresh bucket per request — the admin limit never
+    fired. Admin traffic is one operator behind one address, so a per-address
+    cap is both simple and a real brute-force backstop."""
+    return get_remote_address()
 
 
 limiter = Limiter(app=app, key_func=browser_key, default_limits=[])
@@ -169,6 +184,20 @@ def configs_corrupt(exc):
                           "Please contact the administrator."), 503
 
 
+def update_configs(fn, factory=dict):
+    """poolstore.update on configs.json with the read path's error shape.
+
+    poolstore loads the file before applying ``fn``; on a corrupt configs.json
+    that load raises a plain json.JSONDecodeError, which used to surface from
+    the admin write routes as an unhandled 500 HTML page. Translate it into
+    ConfigsCorruptError so writes answer the same clean 503 JSON as reads."""
+    try:
+        return poolstore.update(CONFIGS_FILE, fn, factory)
+    except json.JSONDecodeError as exc:
+        applog.log.error(f"configs.json is corrupt: {exc}")
+        raise ConfigsCorruptError(f"configs.json is corrupt: {exc}") from exc
+
+
 def entry_ttl(entry):
     """The lifetime a pool gives a VM (initial lease and idle timeout).
 
@@ -199,7 +228,11 @@ def config_os(config):
 
 
 def config_pool_name(config):
-    return config.get("pool_name") or config_os(config)
+    # Never hand a non-string name to the sorted() pool listings: a legacy or
+    # hand-edited configs.json holding e.g. an integer pool_name must not
+    # crash /api/types and /api/admin/pools — fall back to the OS label.
+    name = config.get("pool_name")
+    return name if isinstance(name, str) and name else config_os(config)
 
 
 def ref_label(configs, ref):
@@ -672,7 +705,7 @@ def types():
         ref = entry_ref(entry)
         group = pools.setdefault(ref, {"name": ref, "code": None, "available": 0, "dispenser": False, "private": False})
         group["available"] += 1
-    return jsonify(pools=sorted(pools.values(), key=lambda p: p["name"]), coded=len(configs), max_vms=MAX_VMS)
+    return jsonify(pools=sorted(pools.values(), key=lambda p: str(p["name"])), coded=len(configs), max_vms=MAX_VMS)
 
 
 @app.route("/api/claim", methods=["POST"])
@@ -847,6 +880,13 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
 def claim_from_pool(config, prebind=None):
     code = normalize_code(config.get("pool_code"))
     pool_name = config_pool_name(config)
+    if config.get("private") and not prebind_authorized():
+        # Private (competition) pools are claimed by the engine, which
+        # identifies itself with the X-Portal-Secret header. To anyone else
+        # the pool is invisible: answer exactly like an unknown code, so the
+        # private flag is enforced at the claim and not just hidden in
+        # /api/types — and a guessed code gets no confirmation oracle.
+        return jsonify(detail="Unknown code."), 404
     if pool_paused(code):
         return jsonify(detail="The organizers have paused this competition. "
                               "Your VM and score are safe; claiming returns "
@@ -1542,8 +1582,14 @@ def admin_required(f):
         if not ADMIN_PASSWORD:
             return jsonify(detail="ADMIN_PASSWORD is not set on the server."), 503
         auth = request.authorization
+        username = (auth.username or "") if auth else ""
         password = (auth.password or "") if auth else ""
-        if not auth or not hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode()):
+        # Both halves of the credential are compared, constant-time: the
+        # username is part of the secret, not decoration (any or empty
+        # username with the right password used to be accepted).
+        user_ok = hmac.compare_digest(username.encode(), ADMIN_USERNAME.encode())
+        password_ok = hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode())
+        if not (user_ok & password_ok):
             return jsonify(detail="Authentication required."), 401, {
                 "WWW-Authenticate": 'Basic realm="Admin"'
             }
@@ -1614,14 +1660,14 @@ def start_job(kind, target, *target_args, pool_code=None):
 
 
 @app.route("/admin")
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_page():
     return send_from_directory(BASE_DIR / "static", "admin.html")
 
 
 @app.route("/api/admin/pool")
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_pool():
     entries = []
@@ -1650,13 +1696,14 @@ def template_check_error(config):
 
 
 @app.route("/api/admin/provision", methods=["POST"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_provision():
     body = {k: v for k, v in json_body().items() if k not in provision.GLOBAL_FIELDS}
     try:
         config = provision.build_config(body)
         provision.require_template_fields(config)
+        provision.require_string_fields(config)
         provision.require_config_ranges(config, MAX_VM_COUNT)
     except (ValueError, TypeError) as exc:
         return jsonify(detail=f"Invalid configuration: {exc}"), 400
@@ -1673,11 +1720,11 @@ def admin_provision():
         configs[config["pool_code"]] = {k: v for k, v in config.items() if k not in provision.GLOBAL_FIELDS}
         return configs
 
-    poolstore.update(CONFIGS_FILE, save, dict)
+    update_configs(save)
 
     job = start_job("provision", provision.run_parallel_provisioning, config, count, pool_code=normalize_code(config.get("pool_code")))
     if job is None:
-        poolstore.update(CONFIGS_FILE, lambda cs: {k: v for k, v in cs.items() if k != config["pool_code"]}, dict)
+        update_configs(lambda cs: {k: v for k, v in cs.items() if k != config["pool_code"]})
         return jsonify(detail="A provision job is already running."), 409
     return jsonify(job_id=job["id"])
 
@@ -1691,7 +1738,7 @@ def entry_activity(entry, now):
 
 
 @app.route("/api/admin/pools")
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_pools():
     configs = load_configs()
@@ -1721,13 +1768,13 @@ def admin_pools():
             "pause_state": cfg.get("pause_state"),
             "config": {k: v for k, v in cfg.items() if k not in provision.SECRET_FIELDS},
         }
-        for code, cfg in sorted(configs.items(), key=lambda item: ref_label(configs, item[0]))
+        for code, cfg in sorted(configs.items(), key=lambda item: str(ref_label(configs, item[0])))
     ]
     return jsonify(pools)
 
 
 @app.route("/api/admin/pools/<code>", methods=["PUT"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_update_pool(code):
     body = json_body()
@@ -1742,8 +1789,11 @@ def admin_update_pool(code):
     try:
         config = provision.build_config({**saved, **overrides})
         provision.require_template_fields(config)
-        # Only range-check the keys this request actually overrides, so a
-        # pre-existing out-of-range value it does not touch keeps working.
+        # Only type- and range-check the keys this request actually overrides,
+        # so a pre-existing bad value it does not touch keeps working (and can
+        # be repaired by an update that does touch it).
+        provision.require_string_fields(
+            config, fields=overrides.keys() & provision.STRING_FIELDS)
         provision.require_config_ranges(
             config, MAX_VM_COUNT,
             fields=overrides.keys() & {"vm_count", "guac_link_ttl_seconds"})
@@ -1767,14 +1817,19 @@ def admin_update_pool(code):
             state["done"] = True
         return configs
 
-    poolstore.update(CONFIGS_FILE, replace, dict)
+    update_configs(replace)
     if not state.get("done"):
         return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
-    return jsonify({k: v for k, v in config.items() if k not in provision.SECRET_FIELDS})
+    # Mirror the save path and GET /api/admin/pools: the response carries the
+    # pool's own settings only, never the env-derived infrastructure fields
+    # (Proxmox host/user/token name, internal Guacamole URL, server paths).
+    return jsonify({k: v for k, v in config.items()
+                    if k not in provision.SECRET_FIELDS
+                    and k not in provision.GLOBAL_FIELDS})
 
 
 @app.route("/api/admin/pools/<code>", methods=["DELETE"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_delete_pool(code):
     state = {}
@@ -1785,14 +1840,14 @@ def admin_delete_pool(code):
             state["done"] = True
         return configs
 
-    poolstore.update(CONFIGS_FILE, remove, dict)
+    update_configs(remove)
     if not state.get("done"):
         return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
     return jsonify(deleted=code)
 
 
 @app.route("/api/admin/redeploy", methods=["POST"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_redeploy():
     body = json_body()
@@ -1839,7 +1894,7 @@ def admin_redeploy():
     if error:
         return jsonify(detail=error), 400
 
-    poolstore.update(CONFIGS_FILE, save, dict)
+    update_configs(save)
     if not state.get("done"):
         return jsonify(detail=f"No saved configuration for pool {code!r}."), 404
 
@@ -1858,13 +1913,13 @@ def admin_redeploy():
                         configs[code].pop(key, None)
             return configs
 
-        poolstore.update(CONFIGS_FILE, rollback, dict)
+        update_configs(rollback)
         return jsonify(detail="A provision job is already running."), 409
     return jsonify(job_id=job["id"])
 
 
 @app.route("/api/admin/destroy", methods=["POST"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_destroy():
     body = json_body()
@@ -1884,7 +1939,7 @@ def admin_destroy():
 
 
 @app.route("/api/admin/extend", methods=["POST"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_extend():
     body = json_body()
@@ -1910,7 +1965,7 @@ def admin_extend():
 
 
 @app.route("/api/admin/lease", methods=["POST"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_lease():
     """Renew the lease of VMs, raising their deadline to at least now+seconds.
@@ -1960,7 +2015,7 @@ def _pause_pool_state(code, **fields):
         if config is not None:
             config.update(fields)
         return configs
-    poolstore.update(CONFIGS_FILE, update, dict)
+    update_configs(update)
 
 
 def _mark_pause_entry(vmid, paused, paused_at=None, mode=None):
@@ -2079,7 +2134,7 @@ def _pool_job_running(code):
 
 
 @app.route("/api/admin/pools/<code>/pause", methods=["POST"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_pause_pool(code):
     code = normalize_code(code)
@@ -2109,7 +2164,7 @@ def admin_pause_pool(code):
 
 
 @app.route("/api/admin/pools/<code>/resume", methods=["POST"])
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_resume_pool(code):
     code = normalize_code(code)
@@ -2142,7 +2197,7 @@ def admin_resume_pool(code):
 
 @app.route("/api/admin/job")
 @app.route("/api/admin/job/<job_id>")
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_job(job_id=None):
     with job_lock:
@@ -2159,7 +2214,7 @@ def admin_job(job_id=None):
 
 
 @app.route("/api/admin/logs")
-@limiter.limit(ADMIN_LIMIT)
+@limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
 def admin_logs():
     try:
@@ -2209,8 +2264,8 @@ def ensure_uids(entries):
 
 def startup():
     try:
-        configs = poolstore.update(CONFIGS_FILE, normalize_configs, dict)
-    except json.JSONDecodeError as exc:
+        configs = update_configs(normalize_configs)
+    except ConfigsCorruptError as exc:
         # Refuse to start on a corrupt configs.json: running with an empty
         #-looking configuration would unpause pools and misreap VMs.
         applog.log.error(f"configs.json is corrupt ({exc}); refusing to start. "

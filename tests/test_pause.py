@@ -101,6 +101,9 @@ def portal(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "CONFIGS_FILE", configs)
     monkeypatch.setattr(server, "POOL_FILE", pool)
     monkeypatch.setattr(server, "ADMIN_PASSWORD", "pw")
+    # The fixture pool is private: claims come from the engine, which
+    # identifies itself with the shared secret.
+    monkeypatch.setattr(server, "PREBIND_SECRET", "sec")
     monkeypatch.setattr(server, "jobs",
                         {"provision": None, "destroy": None,
                          "pause": None, "resume": None})
@@ -148,8 +151,10 @@ def test_pause_then_resume_end_to_end(portal):
     entries = json.loads(pool.read_text())
     assert all(e.get("paused") for e in entries)
 
-    # New claims/opens are refused while paused.
-    assert client.post("/api/claim", json={"code": "ABCDE"}).status_code == 423
+    # New claims/opens are refused while paused. The claim is an engine call
+    # (private pool) and carries the shared secret.
+    assert client.post("/api/claim", json={"code": "ABCDE"},
+                       headers={"X-Portal-Secret": "sec"}).status_code == 423
     assert client.post("/api/open/u1").status_code == 423
     assert client.post("/api/validate", json={"uid": "u1"}).status_code == 423
 

@@ -43,6 +43,10 @@ def _portal(tmp_path, monkeypatch, *, pool_ttl=7200, entries=None):
     monkeypatch.setattr(server, "CONFIGS_FILE", configs)
     monkeypatch.setattr(server, "POOL_FILE", pool)
     monkeypatch.setattr(server, "ADMIN_PASSWORD", "pw")
+    # The fixture pool is private, so claims stand in for engine calls and
+    # carry the shared secret (player-facing claims of private pools are
+    # refused — see tests/test_wave1_fixes.py).
+    monkeypatch.setattr(server, "PREBIND_SECRET", "sec")
     monkeypatch.setattr(server, "jobs",
                         {"provision": None, "destroy": None,
                          "pause": None, "resume": None})
@@ -66,7 +70,8 @@ def _entries(pool):
 
 
 def _claim(client, **body):
-    resp = client.post("/api/claim", json={"code": "ABCDE", **body})
+    resp = client.post("/api/claim", json={"code": "ABCDE", **body},
+                       headers={"X-Portal-Secret": "sec"})
     assert resp.status_code == 200, resp.get_data(as_text=True)
     return resp.get_json()
 
