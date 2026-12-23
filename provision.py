@@ -66,7 +66,7 @@ RECONNECT_IP_TIMEOUT = 30
 
 IP_TIMEOUTS = {"ssh": 120, "vnc": 180, "rdp": 600}
 
-PORT_TIMEOUTS = {"ssh": 300, "vnc": 300, "rdp": 600}
+PORT_TIMEOUTS = {"ssh": 300, "vnc": 300, "rdp": 900}
 
 RECLAIM_IP_TIMEOUT_CAP = 180
 
@@ -176,7 +176,7 @@ def generate_guac_url(config, target_ip, student_id):
                     "username": config["template_vm_username"],
                     "password": config["template_vm_password"],
                     "ignore-cert": "true",
-                    "security": "nla"
+                    "security": "any"
                 }
             }
         }
@@ -314,6 +314,71 @@ def clone_template(proxmox, config, student_id, log):
                 raise CloneError(vmid, exc) from exc
 
 
+def switch_windows_nic_to_dhcp(proxmox, config, vmid, log):
+    """Windows clone NIC repair: flip static-in-guest config to DHCP.
+
+    A template sealed with a static IP from its build realm keeps
+    answering ``network-get-interfaces`` with an address this host can
+    never route (the workshop realm here is 192.168.100.0/24, but e.g. the
+    gavelport DC template ships its build site's 10.250.250.10/24 static).
+    The port probe then cannot succeed no matter the timeout, and every
+    failed provision became a clone + 10-minute wait + destroy loop. Switch
+    every guest NIC to DHCP through the qemu guest agent (the bridge's DHCP
+    server leases reachable addresses -- every other Windows workshop
+    template boots that way) and return the freshly leased IP. Raises on
+    failure so the caller keeps its normal provision-failure semantics.
+    """
+    import guest
+    node = config["proxmox_node"]
+    listing = guest.run(proxmox, node, vmid,
+                        ["cmd.exe", "/c", "netsh", "interface", "show", "interface"],
+                        timeout_s=90)
+    text = listing.get("out-data") or ""
+    names = []
+    for line in text.splitlines():
+        parts = line.split(None, 3)
+        # data rows look like: Enabled   Connected   Dedicated   Ethernet
+        if len(parts) == 4 and parts[0] in ("Enabled", "Disabled") \
+                and parts[1] in ("Connected", "Disconnected"):
+            names.append(parts[3].strip())
+    if not names:
+        raise RuntimeError(f"no guest NICs reported by netsh ({text[:120]!r})")
+    for name in names:
+        log(f"[{vmid}] Guest NIC {name!r}: switching static config to DHCP")
+        tail = ["netsh", "interface", "ip", "set", "address"]
+        result = guest.run(proxmox, node, vmid,
+                           ["cmd.exe", "/c"] + tail + ["name=" + name, "dhcp"],
+                           timeout_s=120)
+        code = result.get("exitcode")
+        if code not in (0, None):
+            # spaced adapter names may lose quoting when the agent joins the
+            # argv into one Windows command line; retry with quotes embedded.
+            result = guest.run(proxmox, node, vmid,
+                               ["cmd.exe", "/c"] + tail + ["name=" + '"' + name + '"', "dhcp"],
+                               timeout_s=120)
+            if result.get("exitcode") not in (0, None):
+                raise RuntimeError(f"netsh set address on {name!r} failed "
+                                   f"(exitcode={result.get('exitcode')})")
+    # DNS should follow the lease too; refusal here is non-fatal.
+    for name in names:
+        try:
+            guest.run(proxmox, node, vmid,
+                      ["cmd.exe", "/c", "netsh", "interface", "ip", "set", "dns",
+                       "name=" + '"' + name + '"', "dhcp"],
+                      timeout_s=120)
+        except Exception:
+            pass
+    deadline = time.time() + 150
+    last_error = None
+    while time.time() < deadline:
+        time.sleep(5)
+        try:
+            return get_vm_ip(proxmox, config, vmid, timeout=30)
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError(f"guest has no usable IP after switching to DHCP: {last_error}")
+
+
 def provision_worker(proxmox, config, student_id, log):
     node = proxmox.nodes(config["proxmox_node"])
     access_method = config["template_vm_access_method"]
@@ -334,7 +399,25 @@ def provision_worker(proxmox, config, student_id, log):
         vm_ip = get_vm_ip(proxmox, config, vmid, timeout=IP_TIMEOUTS.get(access_method, 120))
 
         log(f"[{vmid}] Waiting for {access_method}...")
-        wait_for_port(vm_ip, int(get_port(access_method)), timeout=PORT_TIMEOUTS.get(access_method, 300))
+        try:
+            wait_for_port(vm_ip, int(get_port(access_method)), timeout=PORT_TIMEOUTS.get(access_method, 300))
+        except TimeoutError:
+            if access_method != "rdp":
+                raise
+            # A Windows template sealed in a foreign network realm keeps
+            # announcing an unreachable static IP (qemu-ga reports it
+            # verbatim, e.g. 10.250.250.10), so the probe above can never
+            # connect regardless of the wait. Flip the guest NIC to DHCP and
+            # probe the freshly leased address instead; if even that fails,
+            # raise into the normal cleanup path.
+            log(f"[{vmid}] {access_method} never opened on {vm_ip}; "
+                f"switching guest NIC to DHCP and re-probing")
+            new_ip = switch_windows_nic_to_dhcp(proxmox, config, vmid, log)
+            if not new_ip or new_ip == vm_ip:
+                raise
+            log(f"[{vmid}] Guest acquired lease {new_ip}; waiting again")
+            wait_for_port(new_ip, int(get_port(access_method)), timeout=PORT_TIMEOUTS.get(access_method, 300))
+            vm_ip = new_ip
 
         guac_url, expires_at = generate_guac_url(config, vm_ip, student_id)
         return vmid, student_id, guac_url, expires_at
@@ -362,7 +445,7 @@ def provision_worker(proxmox, config, student_id, log):
             from destroy import destroy_worker
             destroy_worker(proxmox, config["proxmox_node"], vmid, f"workshop-{student_id}", log)
         except Exception as cleanup_exc:
-            log(f"[{vmid}] ⚠️ Cleanup failed, VM may be orphaned: {cleanup_exc}")
+            log(f"[{vmid}] â ï¸ Cleanup failed, VM may be orphaned: {cleanup_exc}")
         raise
 
 
@@ -449,12 +532,12 @@ def run_parallel_provisioning(config, count=None, log=applog.log.info):
                 entries.append(entry)
                 try:
                     full_pool = append_pool_entries(pool_output_file, [entry])
-                    log(f"✅ {student_id} is ready! Added to pool (now {len(full_pool)} total)")
+                    log(f"â {student_id} is ready! Added to pool (now {len(full_pool)} total)")
                 except Exception as exc:
                     pending.append(entry)
-                    log(f"✅ {student_id} is ready! Pool write deferred, will retry at end ({exc})")
+                    log(f"â {student_id} is ready! Pool write deferred, will retry at end ({exc})")
             except Exception as exc:
-                log(f"❌ VM creation failed: {exc}")
+                log(f"â VM creation failed: {exc}")
 
     if pending:
         full_pool = append_pool_entries(pool_output_file, pending)
