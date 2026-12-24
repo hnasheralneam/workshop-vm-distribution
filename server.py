@@ -546,6 +546,21 @@ def finalize_claim(final_entry, url, state, ttl):
 REQUEST_IP_TIMEOUT = 5
 
 
+def mint_session_url(entry, ttl, **kwargs):
+    """Mint a session URL, refreshing the per-pool guac_security override from
+    the live pool config (configs.json). Entries carry the value from
+    provisioning time, but an admin PUT /api/admin/pools/<code> may have
+    changed or cleared it since; provision.mint_session_url rebuilds its
+    config from the entry alone, so without this refresh the override never
+    reaches guacd and every minted token falls back to security="tls"."""
+    enriched = dict(entry)
+    try:
+        enriched["guac_security"] = pool_config(entry_ref(entry)).get("guac_security") or ""
+    except Exception:
+        pass  # keep the entry's stored value; config errors fail loudly in entry_ttl
+    return provision.mint_session_url(enriched, ttl, **kwargs)
+
+
 def mint_or_prune(entry, ttl, pool_predicate, log_prefix, ip_timeout=REQUEST_IP_TIMEOUT):
     """Mint a session URL for entry. If its VM was removed externally, prune
     it from pool.json and retry once against another matching entry. Any other
@@ -553,7 +568,7 @@ def mint_or_prune(entry, ttl, pool_predicate, log_prefix, ip_timeout=REQUEST_IP_
     current = entry
     for _ in range(2):
         try:
-            return provision.mint_session_url(current, ttl, ip_timeout=ip_timeout), current, False
+            return mint_session_url(current, ttl, ip_timeout=ip_timeout), current, False
         except provision.VMNotFoundError:
             applog.log.info(
                 f"{log_prefix}: VM {current['vmid']} not found on Proxmox "
@@ -916,7 +931,7 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
                 return
             ttl = entry_ttl(current)
             try:
-                url = provision.mint_session_url(current, ttl)
+                url = mint_session_url(current, ttl)
             except provision.VMNotFoundError:
                 prune_removed(log_prefix, current)
                 set_ticket(ticket, status="error", detail=detail)
@@ -1017,7 +1032,7 @@ def validate():
         return jsonify(valid=False, expired=is_expired(entry))
     if not is_expired(entry):
         try:
-            fresh = provision.mint_session_url(entry, remaining_ttl(entry), ip_timeout=REQUEST_IP_TIMEOUT)
+            fresh = mint_session_url(entry, remaining_ttl(entry), ip_timeout=REQUEST_IP_TIMEOUT)
         except provision.VMNotFoundError:
             prune_removed("Validate", entry)
             return jsonify(valid=False)
@@ -1120,7 +1135,7 @@ def reconnect():
     if is_expired(entry):
         return jsonify(valid=False, expired=True), 410
     try:
-        fresh = provision.mint_session_url(entry, remaining_ttl(entry), ip_timeout=REQUEST_IP_TIMEOUT)
+        fresh = mint_session_url(entry, remaining_ttl(entry), ip_timeout=REQUEST_IP_TIMEOUT)
     except provision.VMNotFoundError:
         prune_removed("Reconnect", entry)
         return jsonify(valid=False, expired=True)
@@ -1420,7 +1435,7 @@ def prepare_open(uid):
     if gone is not None:
         return gone
     try:
-        url = provision.mint_session_url(entry, remaining_ttl(entry))
+        url = mint_session_url(entry, remaining_ttl(entry))
     except Exception as exc:
         applog.log.info(f"Open {uid}: mint failed: {exc}")
         return {"valid": False, "detail": "Could not reach the VM. Try again in a moment.",

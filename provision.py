@@ -601,6 +601,7 @@ def run_parallel_provisioning(config, count=None, log=applog.log.info):
                 "template_vm_username": config["template_vm_username"],
                 "template_vm_password": config["template_vm_password"],
                 "template_vm_domain": config.get("template_vm_domain") or "",
+                "guac_security": config.get("guac_security") or "",
                 "created_at": time.time()}
 
     # keep max_workers low or parallel clones hammer the Proxmox API
@@ -668,6 +669,7 @@ def mint_session_url(entry, guac_link_ttl_seconds, log=applog.log.info, ip_timeo
         "template_vm_username": entry.get("template_vm_username"),
         "template_vm_password": entry.get("template_vm_password"),
         "template_vm_domain": entry.get("template_vm_domain"),
+        "guac_security": entry.get("guac_security"),
         "guac_link_ttl_seconds": guac_link_ttl_seconds,
         "vm_count": 1,
     })
