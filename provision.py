@@ -58,7 +58,7 @@ GROUPS = ("Workshop", "Challenge", "Generic")
 #: instances of 'int' and 'str'".
 STRING_FIELDS = {"pool_name", "template_vm_access_method",
                  "template_vm_username", "template_vm_password", "group",
-                 "guac_security"}
+                 "guac_security", "template_vm_domain"}
 
 
 class VMNotFoundError(RuntimeError):
@@ -112,6 +112,7 @@ def default_config():
         "template_vm_id": None,
         "template_vm_username": None,
         "template_vm_password": None,
+        "template_vm_domain": None,
         "guacamole_url": os.getenv("GUACAMOLE_URL"),
         "guacamole_internal_url": os.getenv("GUACAMOLE_INTERNAL_URL") or os.getenv("GUACAMOLE_URL"),
         "guacamole_key": os.getenv("GUACAMOLE_KEY"),
@@ -243,21 +244,39 @@ def generate_guac_url(config, target_ip, student_id):
     expires_at = time.time() + config["guac_link_ttl_seconds"]
     access_method = config["template_vm_access_method"]
 
+    username = config["template_vm_username"]
+    domain = config.get("template_vm_domain") or ""
+    if access_method == "rdp" and not domain and "\\" in username:
+        # A backslash-qualified name (DOMAIN\user) stuffed into guac's
+        # "username" parameter leaves guac's separate "domain" parameter
+        # empty, and Windows then runs the logon in the MACHINE's local
+        # domain. On a domain controller there are no local accounts, so
+        # the interactive logon fails with STATUS_NO_SUCH_USER (Security
+        # 4625 substatus 0xC0000064, domain = machine name) and the
+        # half-built session is torn down ~30s later with
+        # ERRINFO_LOGOFF_BY_USER; CredSSP/NLA aborts pre-validation on the
+        # same bad name, which guacd's FreeRDP 2.11.7 mislabels as
+        # "Credentials expired". Split it into guac's domain + username.
+        domain, username = username.split("\\", 1)
+
     parameters = {
         "hostname": target_ip,
         "port": get_port(access_method),
-        "username": config["template_vm_username"],
+        "username": username,
         "password": config["template_vm_password"],
         "ignore-cert": "true",
     }
+    if access_method == "rdp" and domain:
+        parameters["domain"] = domain
     if access_method == "rdp":
-        # guacd's bundled FreeRDP 2.11.7 aborts mid-CredSSP against WS2022 and
-        # mislabels the fatal TLS alert as "Credentials expired" (packet-
-        # capture verified; a wrong password produces the byte-identical
-        # error). A plain TLS logon with the same credentials works. NLA buys
-        # nothing here: ignore-cert is already true, so the server identity is
-        # not verified either way. Per-pool override via guac_security;
-        # "any" still lets the server pick HYBRID, so the default is "tls".
+        # Default "tls": proven to complete a full interactive logon (LSM
+        # "Session logon succeeded" + shell start) against the WS2022 DC
+        # templates once the username is domain-qualified (see above).
+        # guacd's bundled FreeRDP 2.11.7 maps a fatal TLS alert during
+        # CredSSP to "password certainly expired", which made NLA failures
+        # look like credential problems; with the domain parameter set,
+        # per-pool guac_security="nla" can be tried. "any" still lets the
+        # server pick HYBRID, so it is not a neutral choice.
         parameters["security"] = config.get("guac_security") or "tls"
     payload = {
         "username": student_id,
@@ -581,6 +600,7 @@ def run_parallel_provisioning(config, count=None, log=applog.log.info):
                 "access_method": access_method, "pool_code": config.get("pool_code") or "",
                 "template_vm_username": config["template_vm_username"],
                 "template_vm_password": config["template_vm_password"],
+                "template_vm_domain": config.get("template_vm_domain") or "",
                 "created_at": time.time()}
 
     # keep max_workers low or parallel clones hammer the Proxmox API
@@ -647,6 +667,7 @@ def mint_session_url(entry, guac_link_ttl_seconds, log=applog.log.info, ip_timeo
         "template_vm_access_method": entry.get("access_method"),
         "template_vm_username": entry.get("template_vm_username"),
         "template_vm_password": entry.get("template_vm_password"),
+        "template_vm_domain": entry.get("template_vm_domain"),
         "guac_link_ttl_seconds": guac_link_ttl_seconds,
         "vm_count": 1,
     })

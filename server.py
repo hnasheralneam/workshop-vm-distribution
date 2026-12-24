@@ -1291,6 +1291,7 @@ def run_redeem_provision(ticket, config):
             "pool_code": normalize_code(config.get("pool_code")),
             "template_vm_username": config["template_vm_username"],
             "template_vm_password": config["template_vm_password"],
+            "template_vm_domain": config.get("template_vm_domain") or "",
             "created_at": time.time(),
         }
         if claimant:
