@@ -25,10 +25,12 @@ load_dotenv()
 
 INT_FIELDS = {"template_vm_id", "guac_link_ttl_seconds", "vm_count"}
 
-#: Bounds on ``guac_link_ttl_seconds`` (a pool's per-VM lifetime): one minute
-#: to 30 days. The admin routes reject values outside this range and the
-#: portal clamps pre-existing ones to it.
-GUAC_LINK_TTL_MIN = 60
+#: Bounds on ``guac_link_ttl_seconds`` (a pool's per-VM lifetime). The minimum
+#: must stay at or above the portal's CLAIM_GRACE_SECONDS (120, server.py):
+#: a shorter lease expires before the claim grace does, so the VM can never be
+#: claimed (available=0 forever) and is only reaped. The admin routes reject
+#: values outside this range and the portal clamps pre-existing ones to it.
+GUAC_LINK_TTL_MIN = 120
 GUAC_LINK_TTL_MAX = 30 * 86400
 
 SECRET_FIELDS = {"proxmox_token_secret", "template_vm_password", "guacamole_key"}
@@ -55,7 +57,8 @@ GROUPS = ("Workshop", "Challenge", "Generic")
 #: public /api/types included — with "TypeError: '<' not supported between
 #: instances of 'int' and 'str'".
 STRING_FIELDS = {"pool_name", "template_vm_access_method",
-                 "template_vm_username", "template_vm_password", "group"}
+                 "template_vm_username", "template_vm_password", "group",
+                 "guac_security"}
 
 
 class VMNotFoundError(RuntimeError):
@@ -120,6 +123,7 @@ def default_config():
         "dispenser": "",
         "private": "",
         "group": "Generic",
+        "guac_security": None,
         "modified_at": 0,
     }
 
@@ -138,8 +142,18 @@ def build_config(overrides=None):
         config["guacamole_internal_url"] = config["guacamole_url"]
 
     for field in INT_FIELDS:
-        if config[field] is not None:
-            config[field] = int(config[field])
+        value = config[field]
+        if value is None:
+            continue
+        # Reject bools and floats instead of laundering them through int():
+        # int(True) == 1 and int(2.9) == 2 would otherwise sail past the
+        # explicit type checks in require_config_ranges (which run on the
+        # built config). Numeric strings (environment variables, forms)
+        # still coerce; int() itself rejects non-numeric strings.
+        if isinstance(value, bool) or isinstance(value, float):
+            raise ValueError(
+                f"{field} must be an integer, not {type(value).__name__}")
+        config[field] = int(value)
 
     proxmox_host = config["proxmox_url"]
     proxmox_scheme = "https"
@@ -229,6 +243,22 @@ def generate_guac_url(config, target_ip, student_id):
     expires_at = time.time() + config["guac_link_ttl_seconds"]
     access_method = config["template_vm_access_method"]
 
+    parameters = {
+        "hostname": target_ip,
+        "port": get_port(access_method),
+        "username": config["template_vm_username"],
+        "password": config["template_vm_password"],
+        "ignore-cert": "true",
+    }
+    if access_method == "rdp":
+        # guacd's bundled FreeRDP 2.11.7 aborts mid-CredSSP against WS2022 and
+        # mislabels the fatal TLS alert as "Credentials expired" (packet-
+        # capture verified; a wrong password produces the byte-identical
+        # error). A plain TLS logon with the same credentials works. NLA buys
+        # nothing here: ignore-cert is already true, so the server identity is
+        # not verified either way. Per-pool override via guac_security;
+        # "any" still lets the server pick HYBRID, so the default is "tls".
+        parameters["security"] = config.get("guac_security") or "tls"
     payload = {
         "username": student_id,
         "expires": int(expires_at * 1000),
@@ -236,14 +266,7 @@ def generate_guac_url(config, target_ip, student_id):
             f"Workshop VM - {student_id}": {
                 "id": str(uuid.uuid4()),
                 "protocol": access_method,
-                "parameters": {
-                    "hostname": target_ip,
-                    "port": get_port(access_method),
-                    "username": config["template_vm_username"],
-                    "password": config["template_vm_password"],
-                    "ignore-cert": "true",
-                    "security": "nla"
-                }
+                "parameters": parameters,
             }
         }
     }

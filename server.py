@@ -91,7 +91,26 @@ jobs = {"provision": None, "destroy": None, "pause": None, "resume": None}
 
 @app.errorhandler(RateLimitExceeded)
 def rate_limited(exc):
-    return jsonify(detail="Too many requests. Please wait a minute and try again."), 429
+    # Retry-After so well-behaved clients back off instead of retrying blind.
+    # flask-limiter exposes the reset delay differently across versions, so
+    # read it defensively and fall back to the message's one minute.
+    retry_after = getattr(exc, "retry_after", None)
+    if retry_after is None:
+        limit = getattr(exc, "limit", None)
+        reset_at = getattr(limit, "reset_at", None) if limit is not None else None
+        if reset_at:
+            try:
+                retry_after = max(1, int(reset_at - time.time()))
+            except (TypeError, ValueError):
+                retry_after = None
+    try:
+        seconds = max(1, int(retry_after)) if retry_after is not None else 60
+    except (TypeError, ValueError):
+        seconds = 60
+    resp = jsonify(detail="Too many requests. Please wait a minute and try again.")
+    resp.status_code = 429
+    resp.headers["Retry-After"] = str(seconds)
+    return resp
 
 
 @app.errorhandler(413)
@@ -165,6 +184,32 @@ class ConfigsCorruptError(RuntimeError):
     """configs.json exists but does not parse as JSON."""
 
 
+class PoolCorruptError(RuntimeError):
+    """pool.json exists but does not parse as JSON."""
+
+
+def load_pool():
+    """load_pool() with the configs.json error shape.
+
+    A corrupt pool.json used to surface from public endpoints as an
+    unhandled 500 HTML page; translate it so every route answers the same
+    clean 503 JSON as a corrupt configs.json."""
+    try:
+        return poolstore.load(POOL_FILE)
+    except json.JSONDecodeError as exc:
+        applog.log.error(f"pool.json is corrupt: {exc}")
+        raise PoolCorruptError(f"pool.json is corrupt: {exc}") from exc
+
+
+def update_pool(fn, factory=list):
+    """update_pool(...) with the same error translation."""
+    try:
+        return poolstore.update(POOL_FILE, fn, factory)
+    except json.JSONDecodeError as exc:
+        applog.log.error(f"pool.json is corrupt: {exc}")
+        raise PoolCorruptError(f"pool.json is corrupt: {exc}") from exc
+
+
 def load_configs():
     if not CONFIGS_FILE.exists():
         return {}
@@ -181,6 +226,14 @@ def configs_corrupt(exc):
     # A corrupt configs.json must never look like "no pools, nothing paused":
     # fail loudly instead of serving claims or reaping paused pools.
     return jsonify(detail="The portal configuration is unreadable right now. "
+                          "Please contact the administrator."), 503
+
+
+@app.errorhandler(PoolCorruptError)
+def pool_corrupt(exc):
+    # Same contract as a corrupt configs.json: fail loudly, never serve
+    # claims or reaps from a pool state that could not be read.
+    return jsonify(detail="The portal's VM pool state is unreadable right now. "
                           "Please contact the administrator."), 503
 
 
@@ -330,7 +383,7 @@ def claimant_key():
 def active_claims(key):
     """VMs this visitor currently holds: claimed, and not released, retired,
     being destroyed or expired."""
-    return sum(1 for e in poolstore.load(POOL_FILE)
+    return sum(1 for e in load_pool()
                if e.get("claimant") == key and e.get("claimed")
                and not e.get("released") and not e.get("retired")
                and not e.get("destroying") and not is_expired(e))
@@ -383,7 +436,7 @@ def attach_prebind(uid, prebind):
                     entry["prebind"] = dict(prebind)
         return entries
 
-    poolstore.update(POOL_FILE, apply)
+    update_pool(apply)
 
 
 def update_prebind(uid, **fields):
@@ -393,7 +446,7 @@ def update_prebind(uid, **fields):
                 entry["prebind"].update(fields)
         return entries
 
-    poolstore.update(POOL_FILE, apply)
+    update_pool(apply)
 
 
 def prebind_argv(entry, code):
@@ -484,7 +537,7 @@ def finalize_reservation(entries, vmid, url, state, ttl):
 
 
 def finalize_claim(final_entry, url, state, ttl):
-    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], url, state, ttl))
+    update_pool(lambda es: finalize_reservation(es, final_entry["vmid"], url, state, ttl))
     return bool(state.get("done"))
 
 
@@ -517,7 +570,7 @@ def mint_or_prune(entry, ttl, pool_predicate, log_prefix, ip_timeout=REQUEST_IP_
                     state["next"] = nxt
                 return entries
 
-            poolstore.update(POOL_FILE, prune_and_pick)
+            update_pool(prune_and_pick)
             if "next" not in state:
                 return None, None, False
             current = state["next"]
@@ -529,7 +582,7 @@ def mint_or_prune(entry, ttl, pool_predicate, log_prefix, ip_timeout=REQUEST_IP_
 
 def prune_removed(prefix, entry):
     applog.log.info(f"{prefix}: VM {entry['vmid']} not found on Proxmox (removed externally); pruned from pool.json")
-    poolstore.update(POOL_FILE, lambda es: remove_dead_entry(es, entry["vmid"]))
+    update_pool(lambda es: remove_dead_entry(es, entry["vmid"]))
 
 
 GHOST_SWEEP_GRACE_SECONDS = 120
@@ -542,7 +595,7 @@ def proxmox_target_for_pool(ref):
 
 def sweep_ghost_vms():
     configs = load_configs()
-    entries = poolstore.load(POOL_FILE)
+    entries = load_pool()
     eligible = [e for e in entries if entry_ref(e) in configs and time.time() - e.get("created_at", 0) >= GHOST_SWEEP_GRACE_SECONDS]
 
     by_target = {}
@@ -584,7 +637,7 @@ def sweep_ghost_vms():
         return
     for vmid in ghost_vmids:
         applog.log.info(f"Sweep: VM {vmid} not found on Proxmox (removed externally); pruned from pool.json")
-    poolstore.update(POOL_FILE, lambda es: [e for e in es if e["vmid"] not in ghost_vmids])
+    update_pool(lambda es: [e for e in es if e["vmid"] not in ghost_vmids])
     applog.log.info(f"Sweep: pruned {len(ghost_vmids)} ghost VM(s) from pool.json")
 
 
@@ -593,7 +646,7 @@ def clean_abandoned_builds():
     records = provision.abandoned_builds()
     if not records:
         return
-    tracked = {entry["vmid"] for entry in poolstore.load(POOL_FILE)}
+    tracked = {entry["vmid"] for entry in load_pool()}
     config = destroy.build_config()
     proxmox = destroy.get_proxmox_client(config)
     node_name = config["proxmox_node"]
@@ -625,7 +678,7 @@ def reap_expired_vms():
     while True:
         time.sleep(REAP_INTERVAL_SECONDS)
         try:
-            entries = poolstore.load(POOL_FILE)
+            entries = load_pool()
         except (OSError, json.JSONDecodeError):
             continue
         if any(is_expired(entry) for entry in entries):
@@ -696,15 +749,24 @@ def images(filename):
 @app.route("/api/types")
 def types():
     configs = load_configs()
+    # Private pools are claimable only by code or by the engine (secret
+    # header); listing their names and free-VM counts to anonymous visitors
+    # leaks competition existence and capacity. The public claim UI filters
+    # them client-side anyway; keep them visible to the engine's own calls.
+    show_private = engine_request()
     pools = {}
     for code, config in configs.items():
-        pools[code] = {"name": config_pool_name(config), "code": None if config.get("private") else code, "available": 0, "dispenser": bool(config.get("dispenser")), "private": bool(config.get("private")), "os": config_os(config)}
-    for entry in poolstore.load(POOL_FILE):
-        if not is_available(entry) or entry_ref(entry) not in configs:
+        if config.get("private") and not show_private:
             continue
+        pools[code] = {"name": config_pool_name(config), "code": None if config.get("private") else code, "available": 0, "dispenser": bool(config.get("dispenser")), "private": bool(config.get("private")), "os": config_os(config)}
+    for entry in load_pool():
         ref = entry_ref(entry)
-        group = pools.setdefault(ref, {"name": ref, "code": None, "available": 0, "dispenser": False, "private": False})
-        group["available"] += 1
+        # ref not in pools covers both unknown refs and private pools hidden
+        # above; a setdefault here would re-leak a hidden pool's code as its
+        # display name.
+        if ref not in pools or not is_available(entry):
+            continue
+        pools[ref]["available"] += 1
     return jsonify(pools=sorted(pools.values(), key=lambda p: str(p["name"])), coded=len(configs), max_vms=MAX_VMS)
 
 
@@ -740,7 +802,7 @@ def claim():
             state["entry"] = entry
         return entries
 
-    poolstore.update(POOL_FILE, reserve)
+    update_pool(reserve)
     if "entry" not in state:
         return jsonify(detail="No VMs available right now. Please contact your instructor."), 404
 
@@ -806,7 +868,7 @@ def run_claim_wait(ticket, config):
                     state["entry"] = entry
                 return entries
 
-            poolstore.update(POOL_FILE, reserve)
+            update_pool(reserve)
             if "entry" in state:
                 entry = state["entry"]
 
@@ -819,7 +881,7 @@ def run_claim_wait(ticket, config):
                     set_ticket(ticket, status="ready", url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
                     return
                 if transient and final_entry is not None:
-                    poolstore.update(POOL_FILE, lambda es: unreserve(es, final_entry["vmid"]))
+                    update_pool(lambda es: unreserve(es, final_entry["vmid"]))
             if not running:
                 break
             time.sleep(3)
@@ -832,7 +894,7 @@ def run_claim_wait(ticket, config):
         applog.log.info(f"Claim wait failed: {exc}")
         if state.get("entry"):
             entry_vmid = state["entry"]["vmid"]
-            poolstore.update(POOL_FILE, lambda es: unreserve(es, entry_vmid))
+            update_pool(lambda es: unreserve(es, entry_vmid))
         set_ticket(ticket, status="error", detail="Provisioning failed. Please try again.")
 
 
@@ -848,7 +910,7 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
         deadline = time.time() + MINT_RETRY_SECONDS
         while time.time() < deadline:
             time.sleep(20)
-            current = next((e for e in poolstore.load(POOL_FILE) if e["vmid"] == vmid), None)
+            current = next((e for e in load_pool() if e["vmid"] == vmid), None)
             if current is None:
                 set_ticket(ticket, status="error", detail=detail)
                 return
@@ -863,17 +925,17 @@ def run_mint_retry(ticket, entry, pool_predicate, log_prefix):
                 applog.log.info(f"{log_prefix}: mint retry for VM {vmid}: {exc}")
                 continue
             state = {"claimant": ticket_claimant(ticket)}
-            poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, vmid, url, state, ttl))
+            update_pool(lambda es: finalize_reservation(es, vmid, url, state, ttl))
             if state.get("done"):
                 set_ticket(ticket, status="ready", url=url, expires_at=state.get("expires_at"), uid=state.get("uid"))
                 return
             set_ticket(ticket, status="error", detail=detail)
             return
-        poolstore.update(POOL_FILE, lambda es: unreserve(es, vmid))
+        update_pool(lambda es: unreserve(es, vmid))
         set_ticket(ticket, status="error", detail=detail)
     except Exception as exc:
         applog.log.info(f"{log_prefix}: mint retry failed for VM {vmid}: {exc}")
-        poolstore.update(POOL_FILE, lambda es: unreserve(es, vmid))
+        update_pool(lambda es: unreserve(es, vmid))
         set_ticket(ticket, status="error", detail=detail)
 
 
@@ -904,7 +966,7 @@ def claim_from_pool(config, prebind=None):
             state["entry"] = entry
         return entries
 
-    poolstore.update(POOL_FILE, reserve)
+    update_pool(reserve)
     if "entry" in state:
         entry = state["entry"]
 
@@ -945,7 +1007,7 @@ def validate():
     body = json_body()
     uid = body.get("uid")
     url = body.get("url", "")
-    entries = poolstore.load(POOL_FILE)
+    entries = load_pool()
     entry = find_entry(entries, uid, url)
     if entry is None or entry.get("released"):
         return jsonify(valid=False)
@@ -975,7 +1037,7 @@ def validate():
                 state["ok"] = True
             return entries
 
-        poolstore.update(POOL_FILE, recheck)
+        update_pool(recheck)
         if not state.get("ok"):
             return jsonify(valid=False)
         return jsonify(valid=True, url=fresh, uid=entry.get("uid"), expires_at=entry.get("expires_at"))
@@ -1001,7 +1063,7 @@ def validate():
             state["entry"] = replacement
         return current
 
-    poolstore.update(POOL_FILE, replace_expired)
+    update_pool(replace_expired)
     if state.get("gone"):
         return jsonify(valid=False)
     if "entry" not in state:
@@ -1029,11 +1091,11 @@ def validate():
                 entries = unreserve(entries, final_entry["vmid"])
             return entries
 
-        poolstore.update(POOL_FILE, restore)
+        update_pool(restore)
         return jsonify(valid=False, expired=True, retry=True,
                        detail="Could not prepare a replacement machine. Please try again.")
 
-    poolstore.update(POOL_FILE, lambda es: finalize_reservation(es, final_entry["vmid"], fresh, state, ttl))
+    update_pool(lambda es: finalize_reservation(es, final_entry["vmid"], fresh, state, ttl))
     if not state.get("done"):
         return jsonify(valid=False, expired=True)
     return jsonify(valid=False, expired=True, url=fresh, expires_at=state.get("expires_at"), uid=state.get("uid"))
@@ -1046,7 +1108,7 @@ def reconnect():
     body = json_body()
     uid = body.get("uid")
     url = body.get("url", "")
-    entry = find_entry(poolstore.load(POOL_FILE), uid, url)
+    entry = find_entry(load_pool(), uid, url)
     if entry is None:
         return jsonify(valid=False), 404
     if pool_paused(entry_ref(entry)):
@@ -1082,7 +1144,7 @@ def reconnect():
                     state["gone"] = e
         return entries
 
-    poolstore.update(POOL_FILE, finalize)
+    update_pool(finalize)
     if not state.get("done"):
         gone = state.get("gone")
         if gone is not None and (gone.get("released") or gone.get("destroying")
@@ -1117,7 +1179,7 @@ def release():
                 state["entry"] = entry
         return entries
 
-    poolstore.update(POOL_FILE, mark_released)
+    update_pool(mark_released)
     if "entry" not in state:
         return jsonify(detail="No assigned machine found."), 404
     if state.get("again"):
@@ -1139,11 +1201,11 @@ def release():
             # Drop our mark so the reaper retries the destroy next cycle.
             applog.log.info(f"Release: destroying VM {entry['vmid']} failed, cleared destroying mark for reaper retry: {exc}")
             try:
-                poolstore.update(POOL_FILE, clear_destroying)
+                update_pool(clear_destroying)
             except Exception as update_exc:
                 applog.log.info(f"Release: could not clear the destroying mark of VM {entry['vmid']}: {update_exc}")
             return
-        poolstore.update(POOL_FILE, lambda es: [e for e in es if e.get("vmid") != entry["vmid"]])
+        update_pool(lambda es: [e for e in es if e.get("vmid") != entry["vmid"]])
 
     threading.Thread(target=destroy_released, daemon=True).start()
     return jsonify(released=True)
@@ -1307,7 +1369,7 @@ def prebind_update():
     code = str(body.get("code") or "").strip().upper()
     if not uid or not JOIN_CODE_RE.match(code):
         return jsonify(detail="uid and a valid one-time code are required."), 400
-    entry = next((e for e in poolstore.load(POOL_FILE) if e.get("uid") == uid), None)
+    entry = next((e for e in load_pool() if e.get("uid") == uid), None)
     if entry is None:
         return jsonify(detail="No machine with that uid."), 404
     if pool_paused(entry_ref(entry)):
@@ -1343,7 +1405,7 @@ def entry_prebind(entry):
 
 
 def find_uid(uid):
-    return next((e for e in poolstore.load(POOL_FILE) if e.get("uid") == uid), None)
+    return next((e for e in load_pool() if e.get("uid") == uid), None)
 
 
 def prepare_open(uid):
@@ -1377,7 +1439,7 @@ def prepare_open(uid):
                     candidate["url"] = url
         return entries
 
-    poolstore.update(POOL_FILE, refresh)
+    update_pool(refresh)
     current = state.get("entry")
     gone = open_gone(current, prebind)
     if gone is not None:
@@ -1672,7 +1734,7 @@ def admin_page():
 def admin_pool():
     entries = []
     configs = load_configs()
-    for entry in poolstore.load(POOL_FILE):
+    for entry in load_pool():
         config = configs.get(entry_ref(entry))
         entries.append({
             "vmid": entry.get("vmid"),
@@ -1744,7 +1806,7 @@ def admin_pools():
     configs = load_configs()
     now = time.time()
     stats = {}
-    for entry in poolstore.load(POOL_FILE):
+    for entry in load_pool():
         ref = entry_ref(entry)
         info = stats.setdefault(ref, {"total": 0, "available": 0, "in_use": 0, "last_used": 0})
         info["total"] += 1
@@ -1958,7 +2020,7 @@ def admin_extend():
                 state["entry"] = entry
         return entries
 
-    poolstore.update(POOL_FILE, extend)
+    update_pool(extend)
     if "entry" not in state:
         return jsonify(detail=f"No VM with vmid {vmid!r}, or it is being destroyed."), 404
     return jsonify(vmid=vmid, expires_at=state["entry"]["expires_at"])
@@ -2005,7 +2067,7 @@ def admin_lease():
                             "expires_at": entry["expires_at"]})
         return entries
 
-    poolstore.update(POOL_FILE, apply)
+    update_pool(apply)
     return jsonify(renewed=len(renewed), entries=renewed)
 
 
@@ -2031,7 +2093,7 @@ def _mark_pause_entry(vmid, paused, paused_at=None, mode=None):
                     entry.pop("paused_at", None)
                     entry.pop("pause_mode", None)
         return entries
-    poolstore.update(POOL_FILE, update)
+    update_pool(update)
 
 
 def _pause_target(code):
@@ -2045,7 +2107,7 @@ def pause_worker(code, mode, todisk, paused_at, log=applog.log.info):
     config, target = _pause_target(code)
     proxmox = provision.get_proxmox_client(target)
     node = proxmox.nodes(target["proxmox_node"])
-    entries = [e for e in poolstore.load(POOL_FILE)
+    entries = [e for e in load_pool()
                if entry_ref(e) == code and not e.get("destroying")]
     errors = []
     if not entries:
@@ -2079,7 +2141,7 @@ def resume_worker(code, paused_s, log=applog.log.info):
     config, target = _pause_target(code)
     proxmox = provision.get_proxmox_client(target)
     node = proxmox.nodes(target["proxmox_node"])
-    entries = [e for e in poolstore.load(POOL_FILE)
+    entries = [e for e in load_pool()
                if entry_ref(e) == code and e.get("paused")
                and not e.get("destroying")]
     errors = []
@@ -2116,7 +2178,7 @@ def resume_worker(code, paused_s, log=applog.log.info):
                             e["expires_at"] = max(float(e["expires_at"]),
                                                   time.time()) + float(paused_s)
                 return entries
-            poolstore.update(POOL_FILE, clear)
+            update_pool(clear)
         except Exception as exc:
             errors.append(f"{vmid}: {exc}")
             log(f"[{vmid}] resume failed: {exc}")
@@ -2271,8 +2333,8 @@ def startup():
         applog.log.error(f"configs.json is corrupt ({exc}); refusing to start. "
                          f"Repair or restore {CONFIGS_FILE} and restart the service.")
         raise SystemExit(f"configs.json is corrupt: {exc}; refusing to start") from exc
-    poolstore.update(POOL_FILE, lambda entries: ensure_uids(migrate_pool_entries([{k: v for k, v in e.items() if k not in ("reserved", "destroying", "claim_ttl_seconds")} for e in entries], configs)))
-    applog.log.info(f"Loaded {len(poolstore.load(POOL_FILE))} VM(s) from {POOL_FILE}")
+    update_pool(lambda entries: ensure_uids(migrate_pool_entries([{k: v for k, v in e.items() if k not in ("reserved", "destroying", "claim_ttl_seconds")} for e in entries], configs)))
+    applog.log.info(f"Loaded {len(load_pool())} VM(s) from {POOL_FILE}")
     if provision.VERIFY_SSL is False:
         applog.log.warning("Proxmox API TLS verification is DISABLED (VERIFY_SSL=false): "
                            "API traffic, including the token, can be intercepted. Set "

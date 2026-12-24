@@ -233,11 +233,16 @@ def test_listings_survive_a_legacy_non_string_name(portal):
     pools = resp.get_json()["pools"]
     names = [p["name"] for p in pools]
     assert all(isinstance(n, str) for n in names), "no non-string name may reach the sort"
-    # The int-named private pool falls back to its OS label (and keeps its
-    # code hidden, as private pools always do).
-    assert "Linux" in names
+    # Anonymous /api/types hides private pools (wave-2 fix), so the int-named
+    # private pool is not listed here at all; the public pool still is.
     assert "Open Lab" in names
-    assert client.get("/api/admin/pools", headers=_auth()).status_code == 200
+    # The admin listing still shows the private pool, falling back to its OS
+    # label instead of crashing on the int name.
+    admin = client.get("/api/admin/pools", headers=_auth())
+    assert admin.status_code == 200
+    admin_names = [p["name"] for p in admin.get_json()]
+    assert all(isinstance(n, str) for n in admin_names)
+    assert "Linux" in admin_names
 
 
 def test_put_can_repair_a_legacy_non_string_name(portal, monkeypatch):
