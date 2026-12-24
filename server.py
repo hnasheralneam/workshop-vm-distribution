@@ -467,6 +467,19 @@ def prebind_argv(entry, code):
     return list(lexer)
 
 
+#: Guest-exec budget for one prebind join command. Sized to the agent join's
+#: worst case (huitz agent/join.py: _post_join makes up to 6 attempts at 15 s
+#: each with ~22 s of backoff, then up to three schtasks calls at 20 s each
+#: plus a 2 s settle and the 25 s first-checkin wait -- about 200 s) with
+#: margin for the cold-clone DNS/AD warm-up seen on fresh DC templates, and
+#: kept bounded because the open job holds a portal thread while it runs.
+#: The engine's console-open budget (huitz engine/workshop.py
+#: OPEN_TOTAL_WAIT_S = 420 s) covers guest.py wait_ready's 120 s boot wait +
+#: this window + a mint margin with headroom, so the engine never gives up
+#: on an open job the portal is still legitimately running.
+PREBIND_JOIN_TIMEOUT_S = 240.0
+
+
 def run_prebind_join(entry, prebind):
     """Run the configured join command in the guest once. Returns (ok, detail)."""
     now = time.time()
@@ -487,7 +500,7 @@ def run_prebind_join(entry, prebind):
         config = destroy.build_config()
         proxmox = destroy.get_proxmox_client(config)
         status = guest.run(proxmox, config["proxmox_node"], entry["vmid"],
-                           argv, timeout_s=90)
+                           argv, timeout_s=PREBIND_JOIN_TIMEOUT_S)
     except Exception as exc:
         detail = f"automatic join failed: {exc}"
         update_prebind(entry["uid"], error=detail)
