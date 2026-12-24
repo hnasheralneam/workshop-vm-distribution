@@ -1851,6 +1851,11 @@ def admin_pools():
     return jsonify(pools)
 
 
+#: Pool fields where an explicit null/empty in PUT /api/admin/pools/<code>
+#: clears the saved value back to the default (see admin_update_pool).
+CLEARABLE_FIELDS = {"guac_security", "template_vm_domain"}
+
+
 @app.route("/api/admin/pools/<code>", methods=["PUT"])
 @limiter.limit(ADMIN_LIMIT, key_func=admin_key)
 @admin_required
@@ -1863,7 +1868,15 @@ def admin_update_pool(code):
         return jsonify(detail="This pool is paused; resume it before "
                               "reconfiguring it.", paused=True), 423
 
-    overrides = {k: v for k, v in body.items() if k != "pool_code" and k not in provision.GLOBAL_FIELDS and v not in (None, "")}
+    # Fields where an explicit null/empty clears the saved value back to the
+    # default. The old filter dropped None/"" for every key, so an admin could
+    # set guac_security="nla" but never clear it again through the API — PUT
+    # {"guac_security": null} was a silent no-op (wave-4 live finding).
+    overrides = {
+        k: v for k, v in body.items()
+        if k != "pool_code" and k not in provision.GLOBAL_FIELDS
+        and (v not in (None, "") or k in CLEARABLE_FIELDS)
+    }
     try:
         config = provision.build_config({**saved, **overrides})
         provision.require_template_fields(config)
